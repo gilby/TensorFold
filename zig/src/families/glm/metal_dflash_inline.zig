@@ -145,7 +145,7 @@ pub const Inline = struct {
             j.sr.held_n = 0;
             var t = try same.tree(x.r.model, &x.pass, s, x.lattices[s], kept, x.kept[2 * s + 1], .{ .nodes = @min(j.depth, max_held), .children = 1 });
             defer t.deinit();
-            x.r.holdChain(j.sr, &t, j.depth, o);
+            x.r.holdChain(j.sr, &t, j.depth, jobs.len == 1 and j.sr.alone, o);
         }
         x.served += 1;
         return true;

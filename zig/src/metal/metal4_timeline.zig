@@ -102,7 +102,10 @@ pub const Timeline = struct {
         t.on = false;
         const r = t.find(name) orelse return;
         r.seen += 1;
-        if (r.seen <= warm or r.done >= t.want) return;
+        const is_prompt = std.mem.startsWith(u8, name, "prompt");
+        const w: u32 = if (is_prompt) 0 else warm;
+        const limit: u32 = if (is_prompt) 1 else t.want;
+        if (r.seen <= w or r.done >= limit) return;
         t.on = true;
         t.cur = r;
         t.count = 0;
@@ -200,7 +203,8 @@ pub const Timeline = struct {
             j += 1;
         }
         if (j != r.each.items.len) r.fits = false;
-        if (r.done == t.want) t.report(r);
+        const limit: u32 = if (std.mem.startsWith(u8, r.name, "prompt")) 1 else t.want;
+        if (r.done == limit) t.report(r);
     }
 
     fn secs(t: *const Timeline, a: u64, b: u64) f64 {

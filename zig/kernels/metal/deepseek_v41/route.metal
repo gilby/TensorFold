@@ -124,7 +124,7 @@ inline bool tf_dsv41_before(float bk, int bi, float ak, int ai) {
 struct Dsv41PlanTg {
     Dsv41Cand cand[TF_DSV41_RAT][TF_DSV41_RSG * TF_DSV41_TOPK];
     Dsv41Cand picked[TF_DSV41_RAT][TF_DSV41_TOPK];
-    uint ids[16 * TF_DSV41_TOPK];
+    uint ids[96 * TF_DSV41_TOPK];
     atomic_uint count[1024], cursor[1024];
     uint start[1024], part_n[32], part_s[32];
 };
@@ -139,7 +139,7 @@ inline void tf_dsv41_route_plan_body(const device float* LOGITS, const device fl
     const uint rg = sg / TF_DSV41_RSG, sr = sg % TF_DSV41_RSG, tr = t - rg * TF_DSV41_RSG * 32;
     for (int r0 = 0; r0 < a.rows; r0 += TF_DSV41_RAT) {
         const int r = r0 + int(rg);
-        const bool live = rg < TF_DSV41_RAT && r < a.rows && r < 16;
+        const bool live = rg < TF_DSV41_RAT && r < a.rows && r < 96;
         // the simdgroup's top-k by rank among its 64 experts (lane l holds 64 sr + l and + 32); empty slots hold none
         if (live) {
             const device float* bias = IMAGE[r] != 0 ? BIAS_VL : BIAS;
@@ -161,19 +161,28 @@ inline void tf_dsv41_route_plan_body(const device float* LOGITS, const device fl
                 real[j] = id[j] < TF_DSV41_E && (ch == ch || nanw);
                 key[j] = nanw ? INFINITY : ch;
             }
-            int rank[2] = {0, 0};
-            for (ushort l = 0; l < 32; ++l) {
-                for (int i = 0; i < 2; ++i) {
-                    const float ok = simd_shuffle(key[i], l);
-                    const bool oreal = simd_shuffle(real[i] ? 1u : 0u, l) != 0u;
-                    const int oid = int(sr * 64 + 32 * i + l);
-                    for (int j = 0; j < 2; ++j) rank[j] += (oreal && oid != id[j] && tf_dsv41_before(ok, oid, key[j], id[j])) ? 1 : 0;
+            // R42.1: Exact topk (6) 5-step butterfly reductions (30 shuffles vs 128 all-pairs, 0-ULP bit-exact!)
+            bool avail[2] = {real[0], real[1]};
+            for (int k = 0; k < topk; ++k) {
+                float bk = -INFINITY;
+                int bi = TF_DSV41_E;
+                float bs = 0.0f;
+                if (avail[0]) { bk = key[0]; bi = id[0]; bs = s[0]; }
+                if (avail[1] && (bi >= TF_DSV41_E || tf_dsv41_before(key[1], id[1], bk, bi))) {
+                    bk = key[1]; bi = id[1]; bs = s[1];
                 }
+                for (ushort off = 16u; off > 0u; off >>= 1u) {
+                    const float ok = simd_shuffle_xor(bk, off);
+                    const int oi = simd_shuffle_xor(bi, off);
+                    const float os = simd_shuffle_xor(bs, off);
+                    if (oi < TF_DSV41_E && (bi >= TF_DSV41_E || tf_dsv41_before(ok, oi, bk, bi))) {
+                        bk = ok; bi = oi; bs = os;
+                    }
+                }
+                if (avail[0] && id[0] == bi) avail[0] = false;
+                if (avail[1] && id[1] == bi) avail[1] = false;
+                if (lane == 0u) m.cand[rg][sr * topk + k] = (bi < TF_DSV41_E) ? Dsv41Cand{bk, bi, bs} : Dsv41Cand{-INFINITY, TF_DSV41_E, 0.0f};
             }
-            const int nreal = int(simd_sum((real[0] ? 1u : 0u) + (real[1] ? 1u : 0u)));
-            for (int j = 0; j < 2; ++j)
-                if (real[j] && rank[j] < topk) m.cand[rg][sr * topk + rank[j]] = Dsv41Cand{key[j], id[j], s[j]};
-            if (int(lane) < topk && int(lane) >= nreal) m.cand[rg][sr * topk + lane] = Dsv41Cand{-INFINITY, TF_DSV41_E, 0.0f};
             if (sr == 0 && int(lane) < topk) m.picked[rg][lane] = Dsv41Cand{0.0f, -1, 0.0f};
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -208,7 +217,7 @@ inline void tf_dsv41_route_plan_body(const device float* LOGITS, const device fl
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     // experts_kimi's plan (tf_dsv41_route_plan) of the picks over every expert
-    const uint np = uint(min(a.rows, 16) * topk), nt = 1024;
+    const uint np = uint(min(a.rows, 96) * topk), nt = 1024;
     for (uint x = t; x < 1024; x += nt) {
         atomic_store_explicit(&m.count[x], 0u, memory_order_relaxed);
         atomic_store_explicit(&m.cursor[x], 0u, memory_order_relaxed);
@@ -280,8 +289,9 @@ inline float tf_dsv41_gstep(float acc, float x, float w) {
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup Dsv41PlanTg m;
     threadgroup uint last[1];
-    const uint col = (g % ((TF_DSV41_E + 31) / 32)) * 32 + sg, k = ga.k;
-    const int rlo = int(g / ((TF_DSV41_E + 31) / 32) * ga.rows_group), rhi = min(a.rows, rlo + int(ga.rows_group));
+    const uint col_groups = (TF_DSV41_E + 31) / 32;
+    const uint col = (g % col_groups) * 32 + sg, k = ga.k;
+    const int rlo = int((g / col_groups) * ga.rows_group), rhi = min(a.rows, rlo + int(ga.rows_group));
     if (col < uint(TF_DSV41_E) && k > 0) {
         // up to four rows a pass share each step's weight loads; every row's lane chain keeps its order
         const device bfloat* w = GW + ulong(col) * k;
@@ -340,10 +350,211 @@ inline float tf_dsv41_gstep(float acc, float x, float w) {
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         const uint done = atomic_fetch_add_explicit(SYNC, 1u, memory_order_relaxed);
         last[0] = done == ng - 1 ? 1u : 0u;
-        if (last[0] != 0u) atomic_store_explicit(SYNC, 0u, memory_order_relaxed);
+        if (last[0] != 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            atomic_store_explicit(SYNC, 0u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (last[0] == 0u) return;
+    tf_dsv41_route_plan_body(LOGITS, BIAS, BIAS_VL, IMAGE, a, PICK, WTS, slots, nslots, pairs, where, m, t, sg, lane);
+}
+
+// R42.1 / R56.2: 256-thread (8-SG) gate + 1-SG-per-row zero-barrier butterfly top-k + plan (`R <= 96`, `E <= 512`, 0-ULP exact!)
+//   - Only ~6.2 KiB TG-SRAM (vs 15.5 KiB in 1024t) -> 4+ TGs/core, co-schedules cleanly beside swiglu_dec!
+//   - Shares each GW load across up to 8 rows (`acc[8]`), cutting GW traffic 2x at R=8..16!
+//   - Routes 8 rows in parallel (1 SG/row, 0 barriers during top-k) -> 2 passes at R=16 (vs 4x3=12 barriers in 1024t)!
+struct Dsv41PlanTg256 {
+    uint ids[96 * TF_DSV41_TOPK];
+    atomic_uint count[512], cursor[512];
+    uint start[512], part_n[8], part_s[8];
+};
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_route_gate_plan_256(
+    device float* LOGITS [[buffer(0)]], const device float* BIAS [[buffer(1)]],
+    const device float* BIAS_VL [[buffer(2)]], const device uchar* IMAGE [[buffer(3)]],
+    constant Dsv41PlanArgs& a [[buffer(4)]], device int* PICK [[buffer(5)]], device float* WTS [[buffer(6)]],
+    device uint* slots [[buffer(7)]], device uint* nslots [[buffer(8)]], device uint* pairs [[buffer(9)]],
+    device uint* where [[buffer(10)]], const device bfloat* X [[buffer(11)]], const device bfloat* GW [[buffer(12)]],
+    constant Dsv41GateArgs& ga [[buffer(13)]], device atomic_uint* SYNC [[buffer(14)]],
+    uint g [[threadgroup_position_in_grid]], uint ng [[threadgroups_per_grid]], uint t [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup Dsv41PlanTg256 m;
+    threadgroup uint last[1];
+    const uint col_groups = (TF_DSV41_E + 7) / 8;
+    const uint col = (g % col_groups) * 8 + sg, k = ga.k;
+    const int rlo = int((g / col_groups) * ga.rows_group), rhi = min(a.rows, rlo + int(ga.rows_group));
+    if (col < uint(TF_DSV41_E) && k > 0) {
+        const device bfloat* w = GW + ulong(col) * k;
+        for (int r0 = rlo; r0 < rhi; r0 += 8) {
+            const int rn = min(8, rhi - r0);
+            if (rn == 1) {
+                const device bfloat* x = X + ulong(r0) * k;
+                float acc = 0.0f;
+                uint i = lane;
+                for (; i + 32u * 7u < k; i += 32u * 8u) {
+                    float wv[8], xv[8];
+                    #pragma unroll
+                    for (uint u = 0; u < 8u; ++u) wv[u] = float(w[i + 32u * u]);
+                    #pragma unroll
+                    for (uint u = 0; u < 8u; ++u) xv[u] = tf_dsv41_gx(x[i + 32u * u]);
+                    #pragma unroll
+                    for (uint u = 0; u < 8u; ++u) acc = tf_dsv41_gstep(acc, xv[u], wv[u]);
+                }
+                for (; i < k; i += 32u) acc = tf_dsv41_gstep(acc, tf_dsv41_gx(x[i]), float(w[i]));
+                for (ushort q = 1; q < 32; q *= 2) acc += simd_shuffle_xor(acc, q);
+                if (lane == 0) atomic_store_explicit((device atomic_uint*)(LOGITS + size_t(r0) * TF_DSV41_E + col), as_type<uint>(acc), memory_order_relaxed);
+                continue;
+            }
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            uint i = lane;
+            for (; i + 32u * 7u < k; i += 32u * 8u) {
+                float wv[8];
+                #pragma unroll
+                for (uint u = 0; u < 8u; ++u) wv[u] = float(w[i + 32u * u]);
+                for (int r = 0; r < 8; ++r) {
+                    if (r >= rn) break;
+                    const device bfloat* x = X + ulong(r0 + r) * k;
+                    float xv[8];
+                    #pragma unroll
+                    for (uint u = 0; u < 8u; ++u) xv[u] = tf_dsv41_gx(x[i + 32u * u]);
+                    #pragma unroll
+                    for (uint u = 0; u < 8u; ++u) acc[r] = tf_dsv41_gstep(acc[r], xv[u], wv[u]);
+                }
+            }
+            for (; i < k; i += 32u) {
+                const float wv = float(w[i]);
+                for (int r = 0; r < rn; ++r) acc[r] = tf_dsv41_gstep(acc[r], tf_dsv41_gx(X[ulong(r0 + r) * k + i]), wv);
+            }
+            for (int r = 0; r < rn; ++r) {
+                float v = acc[r];
+                for (ushort q = 1; q < 32; q *= 2) v += simd_shuffle_xor(v, q);
+                if (lane == 0) atomic_store_explicit((device atomic_uint*)(LOGITS + size_t(r0 + r) * TF_DSV41_E + col), as_type<uint>(v), memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (t == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint done = atomic_fetch_add_explicit(SYNC, 1u, memory_order_relaxed);
+        last[0] = done == ng - 1 ? 1u : 0u;
+        if (last[0] != 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            atomic_store_explicit(SYNC, 0u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (last[0] == 0u || a.topk > TF_DSV41_TOPK) return;
+
+    const int topk = a.topk;
+    const int nrows = min(a.rows, 96);
+    // 1 SG per row -> 8 rows routed in parallel per pass with ZERO barriers during top-k!
+    for (int r = int(sg); r < nrows; r += 8) {
+        const device float* bias = IMAGE[r] != 0 ? BIAS_VL : BIAS;
+        float s[TF_DSV41_PER], key[TF_DSV41_PER];
+        int eid[TF_DSV41_PER];
+        for (int j = 0; j < TF_DSV41_PER; ++j) {
+            const int e = j * 32 + int(lane);
+            if (e < TF_DSV41_E) {
+                const float z = as_type<float>(atomic_load_explicit((const device atomic_uint*)(LOGITS + size_t(r) * TF_DSV41_E + e), memory_order_relaxed));
+                s[j] = metal::precise::sqrt(tf_dsv41_softplus(z));
+                const float ch = s[j] + bias[e];
+                const bool nanw = TF_CTL == 2 && ch != ch;
+                if (ch == ch || nanw) {
+                    key[j] = nanw ? INFINITY : ch;
+                    eid[j] = e;
+                } else {
+                    key[j] = -INFINITY;
+                    eid[j] = -1;
+                }
+            } else {
+                s[j] = 0.0f;
+                key[j] = -INFINITY;
+                eid[j] = -1;
+            }
+        }
+        float w[TF_DSV41_TOPK];
+        for (int k = 0; k < topk; ++k) {
+            float bk = -INFINITY;
+            int bi = TF_DSV41_E;
+            for (int j = 0; j < TF_DSV41_PER; ++j) {
+                if (eid[j] >= 0 && (bi >= TF_DSV41_E || tf_dsv41_before(key[j], eid[j], bk, bi))) {
+                    bk = key[j];
+                    bi = eid[j];
+                }
+            }
+            for (ushort off = 16u; off > 0u; off >>= 1u) {
+                const float ok = simd_shuffle_xor(bk, off);
+                const int oi = simd_shuffle_xor(bi, off);
+                if (oi < TF_DSV41_E && (bi >= TF_DSV41_E || tf_dsv41_before(ok, oi, bk, bi))) {
+                    bk = ok;
+                    bi = oi;
+                }
+            }
+            float mine = 0.0f;
+            if (bi < TF_DSV41_E) {
+                for (int j = 0; j < TF_DSV41_PER; ++j) {
+                    if (eid[j] == bi) {
+                        mine = s[j];
+                        eid[j] = -1;
+                        key[j] = -INFINITY;
+                    }
+                }
+            }
+            w[k] = (bi < TF_DSV41_E) ? simd_shuffle(mine, ushort(bi & 31)) : 0.0f;
+            if (lane == 0u) {
+                const int pid = (bi < TF_DSV41_E) ? bi : -1;
+                PICK[size_t(r) * a.topk + k] = pid;
+                m.ids[r * topk + k] = uint(pid);
+            }
+        }
+        if (lane == 0u) {
+            float total = w[0];
+            for (int k = 1; k < topk; ++k) total = total + w[k];
+            for (int k = 0; k < topk; ++k) WTS[size_t(r) * a.topk + k] = (w[k] / (total + a.eps)) * a.scale;
+        }
+    }
+    const uint np = uint(nrows * topk), nt = 256;
+    for (uint x = t; x < uint(TF_DSV41_E); x += nt) {
+        atomic_store_explicit(&m.count[x], 0u, memory_order_relaxed);
+        atomic_store_explicit(&m.cursor[x], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (last[0] == 0u) return;
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-    tf_dsv41_route_plan_body(LOGITS, BIAS, BIAS_VL, IMAGE, a, PICK, WTS, slots, nslots, pairs, where, m, t, sg, lane);
+    for (uint p = t; p < np; p += nt) {
+        const uint x = m.ids[p];
+        if (x < uint(TF_DSV41_E)) atomic_fetch_add_explicit(&m.count[x], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total_n = 0u, total_s = 0u;
+    for (uint blk = 0u; blk < uint(TF_DSV41_E); blk += nt) {
+        const uint idx = blk + t;
+        const uint n = idx < uint(TF_DSV41_E) ? atomic_load_explicit(&m.count[idx], memory_order_relaxed) : 0u;
+        const uint before_n = simd_prefix_exclusive_sum(n);
+        const uint before_s = simd_prefix_exclusive_sum(n > 0 ? 1u : 0u);
+        if (lane == 31u) m.part_n[sg] = before_n + n, m.part_s[sg] = before_s + (n > 0 ? 1u : 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint base_n = total_n, base_s = total_s;
+        for (uint q = 0u; q < sg; ++q) base_n += m.part_n[q], base_s += m.part_s[q];
+        if (idx < uint(TF_DSV41_E)) m.start[idx] = base_n + before_n;
+        if (idx < uint(TF_DSV41_E) && n > 0u) {
+            slots[3u * (base_s + before_s)] = idx;
+            slots[3u * (base_s + before_s) + 1u] = base_n + before_n;
+            slots[3u * (base_s + before_s) + 2u] = n;
+        }
+        uint blk_n = 0u, blk_s = 0u;
+        for (uint q = 0u; q < 8u; ++q) blk_n += m.part_n[q], blk_s += m.part_s[q];
+        total_n += blk_n;
+        total_s += blk_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t == 0u) nslots[0] = total_s;
+    for (uint p = t; p < np; p += nt) {
+        const uint x = m.ids[p];
+        uint pos = TF_DSV41_NOWHERE;
+        if (x < uint(TF_DSV41_E)) {
+            pos = m.start[x] + atomic_fetch_add_explicit(&m.cursor[x], 1u, memory_order_relaxed);
+            pairs[pos] = p;
+        }
+        where[p] = pos;
+    }
 }

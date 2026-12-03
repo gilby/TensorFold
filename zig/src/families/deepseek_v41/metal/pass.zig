@@ -20,11 +20,11 @@ pub const Pass = struct {
     passes: u64 = 0,
     ingests: u64 = 0,
     begun: Begun = .none,
-    asks: [16]dspark.Ask = undefined,
+    asks: [64]dspark.Ask = undefined,
     n_asks: usize = 0,
 
     pub fn pass(p: *Pass) iface.Pass {
-        return .{ .ptr = p, .vtable = &.{ .ingest = ingest, .propose = propose, .reset = reset, .markov = markov, .begin = begin, .collect = collect, .arm = arm } };
+        return .{ .ptr = p, .vtable = &.{ .ingest = ingest, .ingest_many = ingestMany, .propose = propose, .reset = reset, .markov = markov, .begin = begin, .collect = collect, .arm = arm } };
     }
 
     /// The target's view of the drafter's queued work: a chain after a window, every queued buffer settled before one.
@@ -37,7 +37,7 @@ pub const Pass = struct {
     }
 
     /// Right after a window: each slot's next passes wide or narrow by its rows, then the chain behind it.
-    fn queueChain(ctx: *anyopaque, group: []const iface.Segment, logits: mtl.Buffer, off: usize, taps: mtl.Buffer) void {
+    fn queueChain(ctx: *anyopaque, group: []const iface.Segment, logits: mtl.Buffer, off: usize, taps: []const mtl.Buffer) void {
         const p = self(ctx);
         for (group) |g| p.x.note(g.slot, @intCast(g.tokens.len));
         if (p.early) |e| e.queue(group, logits, off, taps);
@@ -66,6 +66,30 @@ pub const Pass = struct {
         try p.x.ingestQueued(slot, start, .{ .buf = at.buf, .off = at.off, .rows = taps.rows }, rows);
     }
 
+    /// R35.1: Batched multi-slot ingest into the drafter rings in one GPU command buffer.
+    fn ingestMany(ptr: *anyopaque, items: []const iface.IngestItem) anyerror!void {
+        const p = self(ptr);
+        if (items.len == 0) return;
+        var buf: [64]dspark.IngestItem = undefined;
+        var n: usize = 0;
+        for (items) |it| {
+            if (it.rows.len == 0) continue;
+            const at = p.t.bufferOf(it.taps.address) orelse return error.UnknownTaps;
+            p.ingests += 1;
+            if (p.early) |e| if (e.covers(it.slot, it.start, at.buf, at.off, it.rows)) continue;
+            if (n == buf.len) {
+                try p.chainDone();
+                try p.x.ingestManyQueued(buf[0..n]);
+                n = 0;
+            }
+            buf[n] = .{ .slot = it.slot, .start = it.start, .taps = .{ .buf = at.buf, .off = at.off, .rows = it.taps.rows }, .rows = it.rows };
+            n += 1;
+        }
+        if (n == 0) return;
+        try p.chainDone();
+        try p.x.ingestManyQueued(buf[0..n]);
+    }
+
     fn convert(p: *Pass, asks: []const iface.Ask, out: []iface.Proposal, ys: []dspark.Proposal) !void {
         if (asks.len > p.asks.len or out.len != asks.len) return error.TooManySlots;
         for (asks, out, p.asks[0..asks.len], ys[0..asks.len]) |a, o, *x, *y| {
@@ -78,7 +102,7 @@ pub const Pass = struct {
     fn propose(ptr: *anyopaque, asks: []const iface.Ask, out: []iface.Proposal) anyerror!void {
         const p = self(ptr);
         if (p.begun != .none) return error.PassBegun;
-        var ys: [16]dspark.Proposal = undefined;
+        var ys: [64]dspark.Proposal = undefined;
         try p.convert(asks, out, &ys);
         try p.chainDone();
         p.passes += 1;
@@ -105,7 +129,7 @@ pub const Pass = struct {
         const p = self(ptr);
         const how = p.begun;
         p.begun = .none;
-        var ys: [16]dspark.Proposal = undefined;
+        var ys: [64]dspark.Proposal = undefined;
         if (out.len != p.n_asks) return error.BadOutput;
         for (out, ys[0..out.len]) |o, *y| y.* = .{ .drafts = o.drafts, .conf = o.conf, .cand = o.cand, .base = o.base };
         const asks = p.asks[0..p.n_asks];
@@ -116,7 +140,7 @@ pub const Pass = struct {
             .chain => {
                 const e = p.early.?;
                 // a chain settled since (the target drained it): its rows are the host's now, the pass runs here
-                if (e.chain != null and e.chain.?.ask != null) return e.collect(ys[0..out.len]);
+                if (e.chain != null and e.chain.?.n_asks > 0) return e.collect(ys[0..out.len]);
                 try p.chainDone();
                 return p.x.propose(asks, ys[0..out.len]);
             },

@@ -88,11 +88,16 @@ pub const Plan = struct {
 
     /// Ingest rows: positions and ring rows (`slot`'s), `n` rows from `start`.
     pub fn writeIngest(p: *const Plan, c: *const Config, slot: u32, start: u64, n: u32) !void {
-        if (n == 0 or n > max_rows) return error.BadRows;
+        return p.writeIngestAt(c, 0, slot, start, n);
+    }
+
+    /// R35.1: Ingest rows written at offset `dst_row` in `ipos`/`idest` for multi-slot batched ingest.
+    pub fn writeIngestAt(p: *const Plan, c: *const Config, dst_row: u32, slot: u32, start: u64, n: u32) !void {
+        if (n == 0 or dst_row + n > max_rows) return error.BadRows;
         const m = p.ints32();
         for (0..n) |r| {
-            m[ipos + r] = @intCast(start + r);
-            m[idest + r] = @intCast(ringRow(c, slot, start + r));
+            m[ipos + dst_row + r] = @intCast(start + r);
+            m[idest + dst_row + r] = @intCast(ringRow(c, slot, start + r));
         }
     }
 

@@ -75,8 +75,8 @@ pub const Lanes = struct {
     spec: ?spec_mod.Spec = null,
     /// each slot's stream state (null: free)
     by_slot: []?*St,
-    retired: [16]bool = @splat(false),
-    release_requested: [16]bool = @splat(false),
+    retired: [64]bool = @splat(false),
+    release_requested: [64]bool = @splat(false),
     pub const init = @import("lane_owner.zig").init;
     pub const deinit = @import("lane_owner.zig").deinit;
 
@@ -92,7 +92,7 @@ pub const Lanes = struct {
         return .{ .ptr = x, .vtable = if (pieces) &vtable_pieces else &vtable };
     }
 
-    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .first_masked = firstMasked };
+    const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_many = prefillMany, .many_rows = 144, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .first_masked = firstMasked };
     /// a target that runs prompts in pieces (iface.Target begin / piece / finish): the round planner may use them
     const vtable_pieces: be.Backend.VTable = blk: {
         var v = vtable;
@@ -202,6 +202,73 @@ pub const Lanes = struct {
         x.by_slot[slot] = st;
     }
 
+    fn prefillMany(ptr: *anyopaque, ss: []const *Stream) anyerror!bool {
+        const x = self(ptr);
+        const many_fn = x.target.vtable.prefill_many orelse return false;
+        if (ss.len < 2 or ss.len > 16) return false;
+        @import("lane_retire.zig").recover(x);
+        if (ss.len > 64 or x.free.items.len < ss.len) return false;
+        for (ss) |s| {
+            if (x.streams.get(s) != null or s.images.len > 0) return false;
+            const ids = s.prompt();
+            if (ids.len == 0 or ids.len > 144) return false;
+        }
+        try x.settle();
+        var sts: [64]*St = undefined;
+        var items: [64]iface.Target.BatchPrompt = undefined;
+        var firsts: [64]u32 = undefined;
+        var taken: usize = 0;
+        errdefer for (sts[0..taken]) |st| {
+            x.retired[st.slot] = true;
+            _ = @import("lane_retire.zig").retire(x, st);
+        };
+        for (ss, 0..) |s, i| {
+            const slot = x.free.pop().?;
+            const st = x.gpa.create(St) catch |e| {
+                x.free.appendAssumeCapacity(slot);
+                return e;
+            };
+            st.* = .{ .slot = slot };
+            x.by_slot[slot] = st;
+            sts[i] = st;
+            taken = i + 1;
+            if (x.spec) |*sp| sp.forget(slot);
+            x.pass.reset(slot);
+            x.policy.depth.reset(slot);
+            const ids = s.prompt();
+            x.target.admit(slot, s.max_new);
+            try x.target.firstMask(slot, try first_mask.take(x, st, s));
+            items[i] = .{ .slot = slot, .ids = ids, .sampling = s.sampling, .draw = ids.len };
+        }
+        if (!try many_fn(x.target.ptr, items[0..ss.len], firsts[0..ss.len])) {
+            for (sts[0..taken]) |st| {
+                x.retired[st.slot] = true;
+                _ = @import("lane_retire.zig").retire(x, st);
+            }
+            taken = 0;
+            return false;
+        }
+        _ = x.scratch.reset(.retain_capacity);
+        const sa = x.scratch.allocator();
+        var ing_items: [64]@import("lane_ingest.zig").BatchItem = undefined;
+        var n_ing: usize = 0;
+        for (ss, sts[0..ss.len], firsts[0..ss.len]) |s, st, f| {
+            const ids = s.prompt();
+            st.first = f;
+            s.cached = @intCast(x.target.resumedRows(st.slot));
+            st.len = ids.len;
+            const tr: usize = @min(x.target.taps(st.slot).rows, ids.len);
+            const rows = try sa.alloc(u32, tr);
+            for (rows, 0..) |*r, j| r.* = @intCast(j);
+            ing_items[n_ing] = .{ .st = st, .start = ids.len - tr, .rows = rows };
+            n_ing += 1;
+            try x.streams.put(x.gpa, s, st);
+            x.by_slot[st.slot] = st;
+        }
+        try @import("lane_ingest.zig").ingestMany(x, ing_items[0..n_ing]);
+        return true;
+    }
+
     /// A prompt in pieces (lane_host.zig `Rounds`): new slot, drafter context and depth reset, target admits/restores.
     pub fn begin(ptr: *anyopaque, s: *Stream) anyerror!be.Backend.Begun {
         const x = self(ptr);
@@ -240,7 +307,7 @@ pub const Lanes = struct {
     fn roundPieces(ptr: *anyopaque, list: []const be.Backend.Piece) anyerror!void {
         const x = self(ptr);
         try x.settle();
-        var ps: [16]iface.Target.Piece = undefined;
+        var ps: [64]iface.Target.Piece = undefined;
         if (list.len > ps.len) return error.TooManySlots;
         for (list, ps[0..list.len]) |p, *q| {
             const st = try x.get(p.stream);
@@ -253,7 +320,7 @@ pub const Lanes = struct {
     fn roundFinals(ptr: *anyopaque, streams: []const *Stream) anyerror!void {
         const x = self(ptr);
         try x.settle();
-        var fs: [16]iface.Target.Final = undefined;
+        var fs: [64]iface.Target.Final = undefined;
         if (streams.len > fs.len) return error.TooManySlots;
         for (streams, fs[0..streams.len]) |s, *q| q.* = .{ .slot = (try x.get(s)).slot, .ids = s.prompt() };
         return x.target.runReplays(fs[0..streams.len]);
@@ -352,7 +419,17 @@ pub const Lanes = struct {
             @memcpy(o.drafts, tokens[1..]);
         }
         if (x.spec != null) x.armSpec(windows, segs);
+        var t0: std.c.timespec = undefined;
+        if (x.policy.depth.set.online_costs) _ = std.c.clock_gettime(.MONOTONIC, &t0);
         try x.target.window(segs, choices);
+        if (x.policy.depth.set.online_costs) {
+            var t1: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &t1);
+            const dt_ns: i64 = @as(i64, t1.sec - t0.sec) * 1_000_000_000 + @as(i64, t1.nsec - t0.nsec);
+            var total_rows: usize = 0;
+            for (windows) |w| total_rows += w.rows();
+            x.policy.depth.observeVerifyMs(total_rows, windows.len, @as(f64, @floatFromInt(dt_ns)) / 1_000_000.0);
+        }
         for (windows) |w| {
             const st = try x.get(w.stream);
             st.base = st.len;
@@ -426,14 +503,16 @@ pub const Lanes = struct {
         if (asks.len == 0) return;
         const rows = try a.alloc(u32, lanes_max_rows);
         for (rows, 0..) |*r, i| r.* = @intCast(i);
-        for (asks) |ask| {
+        const ing_items = try a.alloc(@import("lane_ingest.zig").BatchItem, asks.len);
+        for (asks, ing_items) |ask, *bi| {
             const st = x.by_slot[ask.slot] orelse return error.UnknownStream;
-            try x.ingest(st, st.base, rows[0 .. ask.start - st.base]);
+            bi.* = .{ .st = st, .start = st.base, .rows = rows[0 .. ask.start - st.base] };
         }
+        try @import("lane_ingest.zig").ingestMany(x, ing_items);
         try sp.run(x.pass, x.opts.siblings > 0);
     }
 
-    const lanes_max_rows = 64;
+    const lanes_max_rows = 384;
 
     fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         const x = self(ptr);
@@ -463,14 +542,18 @@ pub const Lanes = struct {
         const wide = x.wideRound();
         const asks = try a.alloc(iface.Ask, requests.len);
         const whose = try a.alloc(*St, requests.len);
+        const whose_stream = try a.alloc(*Stream, requests.len);
         const depths = try a.alloc(u32, requests.len);
         const row0 = try a.alloc(iface.Warm, requests.len);
         const row0_ids = try a.alloc(u32, requests.len);
+        const ing_items = try a.alloc(@import("lane_ingest.zig").BatchItem, requests.len);
+        var n_ing: usize = 0;
         var n_row0: usize = 0;
         var n: usize = 0;
         for (requests) |r| {
             const st = try x.get(r.stream);
-            const asks_now = r.depth > 0 and !wide;
+            const skip_cool = requests.len == 1 and @import("lane_ingest.zig").deferred(x) and x.policy.depth.stepCooldown(st.slot);
+            const asks_now = r.depth > 0 and !wide and !skip_cool;
             var at = st.len;
             if (r.rows) |path| {
                 if (r.start != st.base) return error.PositionMismatch;
@@ -478,7 +561,10 @@ pub const Lanes = struct {
                 // the speculation ingested another path of this window than the commit kept: the kept one lands now
                 const redo = !done and if (x.spec) |*sp| sp.differs(st.slot, r.start) else false;
                 // a shared round drafts before its keep: the path, not st.len; no ask: the next ingest catches it up
-                if (!done and (asks_now or redo or !@import("lane_ingest.zig").deferred(x))) try x.ingest(st, r.start, path);
+                if (!done and (asks_now or redo or !@import("lane_ingest.zig").deferred(x))) {
+                    ing_items[n_ing] = .{ .st = st, .start = r.start, .rows = path };
+                    n_ing += 1;
+                }
                 at = r.start + path.len;
             }
             if (r.position != at + 1) return error.PositionMismatch;
@@ -496,9 +582,11 @@ pub const Lanes = struct {
             if (n == x.opts.slots) return error.TooManySlots;
             asks[n] = .{ .slot = st.slot, .anchor = anchor, .start = at, .params = dspark.Params.of(r.stream.sampling, at) };
             whose[n] = st;
+            whose_stream[n] = r.stream;
             depths[n] = r.depth;
             n += 1;
         }
+        if (n_ing > 0) try @import("lane_ingest.zig").ingestMany(x, ing_items[0..n_ing]);
         x.target.warm(row0[0..n_row0]);
         if (n == 0) return;
         const b = x.opts.shape.block;
@@ -524,10 +612,16 @@ pub const Lanes = struct {
             }
             x.target.warm(ws);
         }
-        for (props, whose[0..n], depths[0..n], asks[0..n]) |p, st, d, ask| {
+        for (props, whose[0..n], whose_stream[0..n], depths[0..n], asks[0..n]) |p, st, stream, d, ask| {
             st.n = @min(d, b);
             @memcpy(st.held[0..st.n], p.drafts[0..st.n]);
-            for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
+            // R79.1 / DeepInfer D4: Once a draft emits an EOS/stop token, zero subsequent confidences
+            // so finishing seats do not waste verify batch rows at c=16..64.
+            var hit_eos = stream.isEos(ask.anchor);
+            for (0..st.n) |di| {
+                st.conf[di] = if (hit_eos) 0.0 else p.conf[di];
+                if (stream.isEos(st.held[di])) hit_eos = true;
+            }
             if (markov) |m| try x.siblings(a, st, m, p, ask);
         }
     }
@@ -537,7 +631,7 @@ pub const Lanes = struct {
         const c = x.opts.shape.candidates;
         const z0 = try a.alloc(f32, c);
         dspark.markovZ(m, p.cand.?[0..c], p.base.?[0..c], ask.anchor, z0);
-        const smp = ask.params.sampling();
+        const smp = ask.params.filterSampling();
         const got = try tree.ranked(a, p.cand.?[0..c], z0, ask.start + 1, smp, st.held[0..1], st.sib[0..x.opts.siblings]);
         const rows = @min(x.opts.sib_rows, st.n);
         for (st.sib[0..got], 0..) |sib, j| {

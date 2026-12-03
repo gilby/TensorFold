@@ -304,6 +304,7 @@ fn short(j: *const LaneHost.Job) bool {
 pub fn capRows(h: *const LaneHost, rows: u64) u32 {
     if (!h.core.backend.chunk_invariant) return 0;
     if (h.share.policy != .stock and h.share.call_rows > 0) return h.share.call_rows; // policyRun's hint for the call in flight
+    if (rows <= Share.short_rows) return 0; // short prompts always run whole (never sliced into micro-chunks)
     if (!h.decode_cap) return 0;
     if (h.share.defaulted and rows < Share.default_arm_rows) return 0; // the engine's default arms only past the threshold
     if (h.share.p >= 1) return 0;

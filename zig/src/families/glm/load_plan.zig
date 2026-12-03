@@ -10,6 +10,7 @@ const prompt_mod = @import("prompt.zig");
 const ep_mod = @import("ep.zig");
 pub const fit = @import("load_fit.zig");
 const tfq3 = @import("tfq3.zig");
+const sioq = @import("sioq.zig");
 pub const fit_reading = @import("fit_reading.zig");
 pub const fit_candidates = @import("fit_candidates.zig");
 
@@ -76,7 +77,7 @@ pub fn layerBytes(l: anytype, i: usize) !usize {
 
 /// Bytes of layer i's routed experts on this Mac at the first one's widths (the rest must match).
 pub fn expertBytes(l: anytype, i: usize) !usize {
-    if (tfq3.hasLayer(l.dir, i)) return 0;
+    if (sioq.hasLayer(&l.sioq_ctx, i) or tfq3.hasLayer(l.dir, i)) return 0;
     const c = l.c;
     const D: usize = c.hidden;
     const every = i == c.layers;
@@ -84,6 +85,17 @@ pub fn expertBytes(l: anytype, i: usize) !usize {
     const lo: usize = if (every) 0 else c.own[0];
     const per = try projBytes(l, i, lo, "gate_proj", m, D) + try projBytes(l, i, lo, "up_proj", m, D) + try projBytes(l, i, lo, "down_proj", D, m);
     return (if (every) c.experts else c.own[1] - c.own[0]) * per + 9 * 256;
+}
+
+/// Bytes of layer i's affine `down_proj` routed experts alone (mixed SIOQ gate/up + Affine Q8G64 down_proj).
+pub fn downOnlyExpertBytes(l: anytype, i: usize) !usize {
+    const c = l.c;
+    const D: usize = c.hidden;
+    const every = i == c.layers;
+    const m: usize = if (every) c.moe_inter else c.inter[1] - c.inter[0];
+    const lo: usize = if (every) 0 else c.own[0];
+    const per = try projBytes(l, i, lo, "down_proj", D, m);
+    return (if (every) c.experts else c.own[1] - c.own[0]) * per + 3 * 256;
 }
 
 /// An expert's `proj` [n, k]: the FP8 checkpoint's codes and scales, else its affine width's.
@@ -95,6 +107,7 @@ fn projBytes(l: anytype, i: usize, e: usize, proj: []const u8, n: usize, k: usiz
 fn nonMoeMatBytes(l: anytype, comptime fmt: []const u8, args: anytype, rows: usize, k: usize) !usize {
     var nb: [240]u8 = undefined;
     const name = try std.fmt.bufPrint(&nb, fmt, args);
+    if (try sioq.record(&l.sioq_ctx, name, 0, rows, rows, k) != null) return 0;
     if (try tfq3.record(&l.tfq3_ctx, name, 0, rows, rows, k) != null) return 0;
     return affine.bytes(rows, k, try l.widths.of(name)) + 3 * 256;
 }
@@ -103,6 +116,7 @@ fn nonMoeMatBytes(l: anytype, comptime fmt: []const u8, args: anytype, rows: usi
 pub fn stackBytes(l: anytype, comptime fmt: []const u8, args: anytype, parts: []const []const u8, rows: usize, part_rows: []const usize, k: usize, pad: usize) !usize {
     var name: [200]u8 = undefined;
     const base = try std.fmt.bufPrint(&name, fmt, args);
+    if (try sioqStack(l, base, parts, part_rows, k, pad)) |n| return n;
     if (try tfq3Stack(l, base, parts, part_rows, k, pad)) |n| return n;
     var most: usize = 0;
     var first: ?wts.Width = null;
@@ -116,6 +130,25 @@ pub fn stackBytes(l: anytype, comptime fmt: []const u8, args: anytype, parts: []
     }
     const runs = if (mixed) parts.len else 1;
     return (std.mem.alignForward(usize, rows, pad) + (runs - 1) * pad) * most + runs * 3 * 256;
+}
+
+/// A stack with a member in a `.sioq` shard: skip SIOQ-mapped members when budgeting safetensors copy arenas.
+fn sioqStack(l: anytype, base: []const u8, parts: []const []const u8, part_rows: []const usize, k: usize, pad: usize) !?usize {
+    if (l.sioq_ctx.container == null) return null;
+    var any = false;
+    for (parts, part_rows) |p, pr| {
+        var full: [240]u8 = undefined;
+        any = any or try sioq.record(&l.sioq_ctx, try std.fmt.bufPrint(&full, "{s}{s}", .{ base, p }), 0, pr, pr, k) != null;
+    }
+    if (!any) return null;
+    var tot: usize = 0;
+    for (parts, part_rows) |p, pr| {
+        var full: [240]u8 = undefined;
+        const full_s = try std.fmt.bufPrint(&full, "{s}{s}", .{ base, p });
+        if (try sioq.record(&l.sioq_ctx, full_s, 0, pr, pr, k) != null) continue;
+        tot += affine.bytes(std.mem.alignForward(usize, pr, pad), k, try l.widths.of(full_s)) + 3 * 256;
+    }
+    return tot;
 }
 
 /// A stack with a member in nonmoe.tffpw: each other part's own padded rows (TFQ3 members are mapped, not copied).

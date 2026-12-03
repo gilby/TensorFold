@@ -8,7 +8,13 @@ pub const release_fp8_problem = "DeepSeek V4.1 CUDA: this checkpoint stores the 
 
 /// The refusal's text for `c`, null when the checkpoint's format is one this engine runs.
 pub fn problem(c: *const Config) ?[]const u8 {
-    return if (c.format == .release_fp8) release_fp8_problem else null;
+    return switch (c.format) {
+        .release_fp8 => release_fp8_problem,
+        .sioq5 => "DeepSeek V4.1 CUDA: SIOQ v5 packs target Apple Silicon Metal 4.1 NAX; serve this checkpoint on Metal or pack to EXL3 for CUDA",
+        .tfq5 => "DeepSeek V4.1 CUDA: TFQ5 v5 packs are currently wired for Metal; serve on Metal or pack to EXL3 for CUDA",
+        .fitq => "DeepSeek V4.1 CUDA: FITQ v1.0 packs are currently wired for Metal; serve on Metal or pack to EXL3 for CUDA",
+        .exl3 => null,
+    };
 }
 
 test "the CUDA gate refuses a release checkpoint by name and admits the EXL3 one" {

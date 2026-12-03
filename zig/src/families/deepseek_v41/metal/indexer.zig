@@ -25,7 +25,7 @@ pub fn select(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rat
     const s = x.s;
     const l = w.layer;
     const qdim = c.index_heads * c.index_dim;
-    var buf: [pipelines.max_rows]Ctx = undefined;
+    var buf: [ctx_.max_segs]Ctx = undefined;
     for (x.parts(&buf)) |*px| {
         const keys = px.keys(ratio);
         if (keys > s.keys) return error.PastLimit;
@@ -48,9 +48,18 @@ pub fn select(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rat
                 e.barrier();
             }
         }
-        g.topk512(x.p.topk512, e, scores, vis, px.row(s.sel, attn_max * 4), px.rows, @max(keys, 1));
+        const w_keys = @max(keys, 1);
+        const sel_ref = px.row(s.sel, attn_max * 4);
+        if (x.p.sioq) |*nx| {
+            if (!pipelines.sioq.encodeTopk512Chunked(nx, e, scores, vis, sel_ref, px.rows, w_keys)) {
+                g.topk512(x.p.topk512, e, scores, vis, sel_ref, px.rows, w_keys);
+            }
+        } else {
+            g.topk512(x.p.topk512, e, scores, vis, sel_ref, px.rows, w_keys);
+        }
     }
     e.barrier();
+    saveDflySel(x, e, w.layer);
 }
 
 /// Every slot's rows at once, scores a row of s.keys: the scores, the candidate blocks, the top-512, barriers between.
@@ -73,6 +82,28 @@ fn selectAll(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rati
             e.barrier();
         }
     }
-    g.topk512(x.p.topk512, e, s.scores, vis, s.sel, x.rows, s.keys);
+    if (x.p.sioq) |*nx| {
+        if (!pipelines.sioq.encodeTopk512Chunked(nx, e, s.scores, vis, s.sel, x.rows, s.keys)) {
+            g.topk512(x.p.topk512, e, s.scores, vis, s.sel, x.rows, s.keys);
+        }
+    } else {
+        g.topk512(x.p.topk512, e, s.scores, vis, s.sel, x.rows, s.keys);
+    }
     e.barrier();
+    saveDflySel(x, e, l);
+}
+
+fn saveDflySel(x: *const Ctx, e: mtl.ComputeEncoder, layer: u32) void {
+    const nx = &(x.p.sioq orelse return);
+    if (!nx.has_nax) return;
+    const si = pipelines.sioq.dflyStageOf(layer) orelse return;
+    var buf: [ctx_.max_segs]Ctx = undefined;
+    var wrote = false;
+    for (x.parts(&buf)) |*px| {
+        if (px.slot.dfly_sel) |ds| {
+            pipelines.sioq.encodeDfly2SaveSel(nx, e, px.row(x.s.sel, attn_max * 4), ds, px.p0, px.rows, si);
+            wrote = true;
+        }
+    }
+    if (wrote) e.barrier();
 }

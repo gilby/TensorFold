@@ -29,6 +29,7 @@ pub const dspark = @import("dspark.zig");
 pub const dspark_plan = @import("dspark_plan.zig");
 pub const dspark_stage = @import("dspark_stage.zig");
 pub const dspark_weights = @import("dspark_weights.zig");
+pub const markov = @import("markov.zig");
 pub const engram = pipelines.engram;
 pub const snapshots = @import("snapshots.zig");
 pub const picks = @import("picks.zig");
@@ -47,10 +48,18 @@ pub const vision_rows = @import("vision_rows.zig");
 pub const vision_prepare = @import("vision_prepare.zig");
 pub const boot = @import("boot.zig");
 pub const calib = @import("calib.zig");
+pub const sioq_weights = @import("sioq_weights.zig");
+pub const sioq_ops = @import("sioq_ops.zig");
+pub const sioq_engram = @import("sioq_engram.zig");
+pub const tfq5_dsv41 = @import("tfq5_dsv41.zig");
+pub const fitq_dsv41 = @import("fitq_dsv41.zig");
 
 test {
     std.testing.refAllDecls(@This());
     _ = ctx;
+    _ = sioq_weights;
+    _ = sioq_ops;
+    _ = sioq_engram;
     _ = forward;
     _ = prompt;
     _ = prompt_scratch;

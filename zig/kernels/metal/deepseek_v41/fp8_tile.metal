@@ -9,6 +9,7 @@ using namespace metal;
 struct TfDsv41Fp8TileArgs {
   uint K, N, R, groups, per, sgs;
   long xs, ws, ss, ys; // byte strides between the launches of a batch (grid y)
+  uint xrs, yrs; // row strides in elements (0 = K, N)
 };
 
 #define TF_TLD 36  // staged row stride of one column's 32 decoded K values (floats)
@@ -35,15 +36,14 @@ inline half2 tf_dsv41_tile_h2(uint word) {
   return as_type<half2>(((word & 0x007F007Fu) << 7) | ((word & 0x00800080u) << 8));
 }
 
-// Eight weights of one column; a NaN code (0x7F, 0xFF) or a scale past 2^120 takes the per-code path, the same values.
-inline void tf_dsv41_tile_w8(uint2 q, uint code, thread float (&v)[8]) {
+// Eight weights of one column; caller pre-hoists `x256` & `code > 247u` once per group across NJ columns.
+inline void tf_dsv41_tile_w8(uint2 q, uint code, bool sc_bad, float x256, thread float (&v)[8]) {
   const uint2 mag = q & 0x7F7F7F7Fu;
-  if (code > 247u || any(((mag + 0x01010101u) & 0x80808080u) != 0u)) {
+  if (sc_bad || any(((mag + 0x01010101u) & 0x80808080u) != 0u)) {
     const float sc = tf_dsv41_tile_e8m0(code);
     for (uint b = 0; b < 8; ++b) v[b] = tf_dsv41_tile_e4m3(((b < 4 ? q.x : q.y) >> (8 * (b % 4))) & 0xFFu) * sc;
     return;
   }
-  const float x256 = tf_dsv41_tile_e8m0(code) * 256.0f;
   for (uint j = 0; j < 2; ++j) {
     const half2 a = tf_dsv41_tile_h2(q[j]), b = tf_dsv41_tile_h2(q[j] >> 8);
     v[4 * j] = float(a.x) * x256;
@@ -78,19 +78,22 @@ template <uint RT, uint NJ, typename T>
   const device uchar* Sn = S + ulong(n0 / 32) * a.groups;
   const device ushort* xr[RT];
   bool live[RT];
+  const uint xrs = a.xrs ? a.xrs : a.K;
   for (uint t = 0; t < RT; ++t) {
     const uint r = t * 8 + fm;
     live[t] = r < a.R;
-    xr[t] = X + ulong(min(r, a.R - 1)) * a.K + fn;
+    xr[t] = X + ulong(min(r, a.R - 1)) * xrs + fn;
   }
   uint levels = 0;
   while ((1u << levels) < a.per) ++levels;
   const uint g0 = sg * a.per;
   const uint end = min(g0 + a.per, a.groups);
   float stack[TF_TLV][RT][NJ][2];
+#if TF_CTL == 2
   float chain[RT][NJ][2];
   for (uint t = 0; t < RT; ++t)
     for (uint j = 0; j < NJ; ++j) chain[t][j][0] = chain[t][j][1] = 0.0f;
+#endif
   uint2 q[NJ];
   uint code = 0;
   for (uint h = 0; h < NJ; ++h) q[h] = g0 < end ? *(const device uint2*)(Wl + g0 * 32 + 8 * h) : uint2(0);
@@ -101,9 +104,11 @@ template <uint RT, uint NJ, typename T>
     for (uint t = 0; t < RT; ++t)
       for (uint j = 0; j < NJ; ++j) cur[t][j][0] = cur[t][j][1] = 0.0f;
     if (g < end) {
+      const bool sc_bad = code > 247u;
+      const float x256 = sc_bad ? 0.0f : (tf_dsv41_tile_e8m0(code) * 256.0f);
       for (uint h = 0; h < NJ; ++h) {
         float v[8];
-        tf_dsv41_tile_w8(q[h], code, v);
+        tf_dsv41_tile_w8(q[h], code, sc_bad, x256, v);
         dst[2 * h] = float4(v[0], v[1], v[2], v[3]);
         dst[2 * h + 1] = float4(v[4], v[5], v[6], v[7]);
       }
@@ -134,11 +139,11 @@ template <uint RT, uint NJ, typename T>
             cur[t][j][e] = TF_CTL == 3 ? float(half(r)) : r;
           }
     }
-    if (TF_CTL == 2) {
-      for (uint t = 0; t < RT; ++t)
-        for (uint j = 0; j < NJ; ++j) chain[t][j][0] += cur[t][j][0], chain[t][j][1] += cur[t][j][1];
-      continue;
-    }
+#if TF_CTL == 2
+    for (uint t = 0; t < RT; ++t)
+      for (uint j = 0; j < NJ; ++j) chain[t][j][0] += cur[t][j][0], chain[t][j][1] += cur[t][j][1];
+    continue;
+#else
     uint lv = 0;
     while (lv < levels && ((i >> lv) & 1u)) {
       for (uint t = 0; t < RT; ++t)
@@ -148,6 +153,7 @@ template <uint RT, uint NJ, typename T>
     }
     for (uint t = 0; t < RT; ++t)
       for (uint j = 0; j < NJ; ++j) stack[lv][t][j][0] = cur[t][j][0], stack[lv][t][j][1] = cur[t][j][1];
+#endif
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // roots [sg][column][row]: the staging blocks are free once every simdgroup has passed the barrier
@@ -155,7 +161,11 @@ template <uint RT, uint NJ, typename T>
   for (uint t = 0; t < RT; ++t)
     for (uint j = 0; j < NJ; ++j)
       for (uint e = 0; e < 2; ++e)
-        roots[(sg * CB + 8 * j + fn + e) * (RT * 8) + t * 8 + fm] = TF_CTL == 2 ? chain[t][j][e] : stack[levels][t][j][e];
+#if TF_CTL == 2
+        roots[(sg * CB + 8 * j + fn + e) * (RT * 8) + t * 8 + fm] = chain[t][j][e];
+#else
+        roots[(sg * CB + 8 * j + fn + e) * (RT * 8) + t * 8 + fm] = stack[levels][t][j][e];
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint o = tid; o < CB * RT * 8; o += 32 * a.sgs) {
     const uint col = o / (RT * 8), r = o % (RT * 8);
@@ -168,9 +178,9 @@ template <uint RT, uint NJ, typename T>
       for (uint s = 1; s < 16; s *= 2)
         for (uint i = 0; i < 16; i += 2 * s) v[i] += v[i + s];
     }
-    Y[ulong(r) * a.N + n0 + col] = T(v[0]);
+    Y[ulong(r) * (a.yrs ? a.yrs : a.N) + n0 + col] = T(v[0]);
   }
-  if (TF_CTL == 4 && tg.x == 0 && tg.y == 0 && tid == 0) Y[ulong(a.R) * a.N] = T(1.0f);
+  if (TF_CTL == 4 && tg.x == 0 && tg.y == 0 && tid == 0) Y[ulong(a.R) * (a.yrs ? a.yrs : a.N)] = T(1.0f);
 }
 
 #define TF_TILE(RT, NJ, T, NAME) \

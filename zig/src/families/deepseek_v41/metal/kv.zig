@@ -4,9 +4,12 @@ const mtl = @import("metal");
 const Config = @import("dsv41").config.Config;
 const pipelines = @import("pipelines.zig");
 
-/// Window slots a layer keeps: the attention window plus one launch's rows, so no row's keys are overwritten early.
+/// Maximum rows a single slot carries in a decode launch (`depth.slot_rows`).
+pub const slot_max_rows = 16;
+
+/// Window slots a layer keeps: the attention window plus one slot's decode rows, so no row's keys are overwritten early.
 pub fn windowSlots(c: *const Config) u32 {
-    return c.window + pipelines.max_rows;
+    return c.window + slot_max_rows;
 }
 
 /// Bytes of one index key: 64 bytes of E2M1 codes, then four E8M0 scales.
@@ -28,6 +31,12 @@ pub const Region = struct {
     carry: ?mtl.Buffer = null,
     /// the ratio-2 compressor's inputs of the last launch: kv [rows][head_dim] then score [rows][head_dim], fp32
     inputs: ?mtl.Buffer = null,
+    /// cached GPU addresses (avoids 4,480 objc_msgSend calls per multi-slot round in segs.table!)
+    win_addr: u64 = 0,
+    pool_addr: u64 = 0,
+    keys_addr: u64 = 0,
+    carry_addr: u64 = 0,
+    inputs_addr: u64 = 0,
 };
 
 const Ref = pipelines.glue.Ref;
@@ -65,12 +74,41 @@ pub fn tapBytes(c: *const Config) usize {
 /// A shared pool's buffers by layer (null at layers that are not KV sources).
 pub const Shared = struct { pools: []const ?mtl.Buffer, keys: []const ?mtl.Buffer };
 
+pub const dfly_sel_bytes: usize = 256 * 3 * 512 * 4;
+
+pub fn dflyHfnBytes(c: *const Config) usize {
+    return 256 * @as(usize, c.hidden) * 2;
+}
+
 pub const Slot = struct {
     regions: []Region,
     limit: u32,
     a: std.mem.Allocator,
     /// the last launch's DSpark taps (null without targets): row r, target t at (r * targets + t) * hidden
     taps: ?mtl.Buffer = null,
+    /// optional DFly2 ring state (256 positions): top-512 index picks at layers 28/32/36 and post-norm final hidden
+    dfly_sel: ?mtl.Buffer = null,
+    dfly_hfn: ?mtl.Buffer = null,
+
+    pub fn enableDfly(s: *Slot, device: mtl.Device, c: *const Config) !void {
+        if (s.dfly_sel != null) return;
+        const opts = mtl.ResourceOptions.shared;
+        const sel = try device.buffer(dfly_sel_bytes, opts);
+        errdefer sel.deinit();
+        @memset(sel.contents()[0..dfly_sel_bytes], 0);
+        const hbytes = dflyHfnBytes(c);
+        const hfn = try device.buffer(hbytes, opts);
+        @memset(hfn.contents()[0..hbytes], 0);
+        s.dfly_sel = sel;
+        s.dfly_hfn = hfn;
+    }
+
+    pub fn disableTaps(s: *Slot) void {
+        if (s.taps) |t| {
+            t.deinit();
+            s.taps = null;
+        }
+    }
 
     /// Every backbone layer's regions for positions [0, limit) and the taps, zeroed; the carry's scores start at -inf.
     pub fn init(a: std.mem.Allocator, device: mtl.Device, c: *const Config, limit: u32) !Slot {
@@ -91,7 +129,8 @@ pub const Slot = struct {
         for (regions, 0..) |*r, l| {
             const layer: u32 = @intCast(l);
             const wbytes = 2 * @as(usize, windowSlots(c)) * c.head_dim * 2;
-            r.* = .{ .window = try device.buffer(wbytes, opts), .owned = shared == null };
+            const wbuf = try device.buffer(wbytes, opts);
+            r.* = .{ .window = wbuf, .owned = shared == null, .win_addr = wbuf.gpuAddress() };
             made = l + 1;
             @memset(r.window.contents()[0..wbytes], 0);
             if (!c.isKvSource(layer)) continue;
@@ -105,11 +144,15 @@ pub const Slot = struct {
                 r.keys = try device.buffer(@as(usize, rows) * index_key_bytes, opts);
                 @memset(r.keys.?.contents()[0 .. @as(usize, rows) * index_key_bytes], 0);
             }
+            r.pool_addr = r.pool.?.gpuAddress() + r.pool_off;
+            r.keys_addr = r.keys.?.gpuAddress() + r.keys_off;
             if (c.compressRatio(layer) > 1) {
                 r.carry = try device.buffer(4 * @as(usize, c.head_dim) * 4, opts);
                 resetCarry(r, c);
                 r.inputs = try device.buffer(inputBytes(c), opts);
                 @memset(r.inputs.?.contents()[0..inputBytes(c)], 0);
+                r.carry_addr = r.carry.?.gpuAddress();
+                r.inputs_addr = r.inputs.?.gpuAddress();
             }
         }
         var taps: ?mtl.Buffer = null;
@@ -126,6 +169,8 @@ pub const Slot = struct {
             const row0: usize = @intCast(first / c.compressRatio(@intCast(l)));
             r.pool_off = row0 * c.head_dim * 2;
             r.keys_off = row0 * index_key_bytes;
+            r.pool_addr = r.pool.?.gpuAddress() + r.pool_off;
+            r.keys_addr = r.keys.?.gpuAddress() + r.keys_off;
         };
         s.limit = limit;
     }
@@ -142,6 +187,8 @@ pub const Slot = struct {
         for (s.regions) |*r| free(r);
         s.a.free(s.regions);
         if (s.taps) |t| t.deinit();
+        if (s.dfly_sel) |b| b.deinit();
+        if (s.dfly_hfn) |b| b.deinit();
     }
 
     /// The region a layer's compressed attention reads: its KV source's.
@@ -161,6 +208,8 @@ pub const Slot = struct {
             }
         }
         if (s.taps) |t| b.copy(from.taps.?, 0, t, 0, t.length());
+        if (s.dfly_sel) |t| if (from.dfly_sel) |f| b.copy(f, 0, t, 0, t.length());
+        if (s.dfly_hfn) |t| if (from.dfly_hfn) |f| b.copy(f, 0, t, 0, t.length());
         b.end();
     }
 };

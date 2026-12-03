@@ -133,12 +133,59 @@ pub fn prepareIds(b: *const Bufs, c: *const Config, pieces: []const Piece, lk: ?
     return lk orelse error.EngramLookupMissing;
 }
 
+fn engramBatchEnabled() bool {
+    if (std.c.getenv("TF_DSV41_ENGRAM_BATCH")) |v| return v[0] != '0';
+    return true;
+}
+
+var inter_fuse_min_cache: std.atomic.Value(u32) = std.atomic.Value(u32).init(std.math.maxInt(u32));
+
+fn interFuseMinRows() u32 {
+    const cached = inter_fuse_min_cache.load(.monotonic);
+    if (cached != std.math.maxInt(u32)) return cached;
+    var val: u32 = 8;
+    if (std.c.getenv("TF_DSV41_INTER_FUSE_MIN")) |v| {
+        const s = std.mem.span(v);
+        val = std.fmt.parseInt(u32, s, 10) catch 8;
+    }
+    inter_fuse_min_cache.store(val, .monotonic);
+    return val;
+}
+
 /// Engram layer index `li`'s rows of the pieces into rows[li] (a source's reads in flight are waited for).
 pub fn fillRows(b: *const Bufs, c: *const Config, pieces: []const Piece, l: Lookup, li: usize) !void {
     const K = c.hashCols() * c.engram_head_dim;
     var n: usize = 0;
     for (pieces) |pc| n += pc.ids.len;
     const out: []u16 = @alignCast(std.mem.bytesAsSlice(u16, b.bytes(b.rows[li], 2 * n * K)));
+    if (engramBatchEnabled() and pieces.len >= 2) {
+        const cols: usize = c.hashCols();
+        const L = l.host.layer_ids.len;
+        const sh = l.host.headShard(0, 1);
+        var max_ids: usize = 0;
+        for (pieces) |pc| max_ids = @max(max_ids, pc.ids.len);
+        const hashes = try l.a.alloc(i64, max_ids * L * cols);
+        defer l.a.free(hashes);
+        const all_idx = try l.a.alloc(i64, n * sh[1]);
+        defer l.a.free(all_idx);
+        var r0: usize = 0;
+        for (pieces) |pc| {
+            const hbuf = hashes[0 .. pc.ids.len * L * cols];
+            l.host.hash(pc.ids, pc.lookback, hbuf);
+            for (0..pc.ids.len) |t| {
+                @memcpy(
+                    all_idx[(r0 + t) * sh[1] ..][0..sh[1]],
+                    hbuf[(t * L + li) * cols + sh[0] ..][0..sh[1]],
+                );
+            }
+            r0 += pc.ids.len;
+        }
+        if (l.source) |s| {
+            return s.vtable.rows(s.ptr, li, all_idx, c.engram_head_dim, out);
+        }
+        host.engram_host.indexRows(all_idx, c.engram_head_dim, out);
+        return;
+    }
     var r0: usize = 0;
     for (pieces) |pc| {
         try l.host.windowRows(l.a, l.source, pc.ids, pc.lookback, c.engram_layers.items()[li], 0, 1, c.engram_head_dim, out[r0 * K ..][0 .. pc.ids.len * K]);
@@ -148,6 +195,45 @@ pub fn fillRows(b: *const Bufs, c: *const Config, pieces: []const Piece, l: Look
 
 /// Starts reading every Engram layer's rows of the pieces from the source (no source: nothing to start).
 pub fn prefetchRows(pieces: []const Piece, l: Lookup) void {
+    const s = l.source orelse return;
+    if (pieces.len == 0) return;
+    if (engramBatchEnabled()) {
+        const L = l.host.layer_ids.len;
+        if (L == 0 or L > host.engram_host.max_layers) return;
+        const cols: usize = l.host.cols();
+        const sh = l.host.headShard(0, 1);
+        var n: usize = 0;
+        var max_ids: usize = 0;
+        for (pieces) |pc| {
+            n += pc.ids.len;
+            max_ids = @max(max_ids, pc.ids.len);
+        }
+        if (n == 0) return;
+        const hashes = l.a.alloc(i64, max_ids * L * cols) catch return;
+        defer l.a.free(hashes);
+        const per_layer = l.a.alloc(i64, L * n * sh[1]) catch return;
+        defer l.a.free(per_layer);
+        var r0: usize = 0;
+        for (pieces) |pc| {
+            const hbuf = hashes[0 .. pc.ids.len * L * cols];
+            l.host.hash(pc.ids, pc.lookback, hbuf);
+            for (0..L) |li| {
+                const dst_l = per_layer[li * n * sh[1] ..][0 .. n * sh[1]];
+                for (0..pc.ids.len) |t| {
+                    @memcpy(
+                        dst_l[(r0 + t) * sh[1] ..][0..sh[1]],
+                        hbuf[(t * L + li) * cols + sh[0] ..][0..sh[1]],
+                    );
+                }
+            }
+            r0 += pc.ids.len;
+        }
+        for (0..L) |li| {
+            const idx_l = per_layer[li * n * sh[1] ..][0 .. n * sh[1]];
+            s.vtable.issue(s.ptr, li, idx_l) catch {};
+        }
+        return;
+    }
     for (pieces) |pc| l.host.prefetch(l.a, l.source, pc.ids, pc.lookback, 0, 1);
 }
 
@@ -158,23 +244,41 @@ pub fn encodeEmbed(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Buf
 
 /// Layer i: Engram into streams[i % 2], its DSpark tap, then the layer from streams[i % 2] into the other pair.
 pub fn encodeLayer(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, i: usize) !void {
+    return encodeLayerEx(x, e, m, b, i, false);
+}
+
+fn encodeLayerEx(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, i: usize, inter_fuse: bool) !void {
     const c = x.c;
     const w = &m.layers[i];
     if (w.layer != i) return error.LayerOrder;
     const a = i % 2;
+    const is_engram = std.mem.indexOfScalar(u32, c.engram_layers.items(), w.layer) != null;
     if (std.mem.indexOfScalar(u32, c.engram_layers.items(), w.layer)) |li| {
         try engram(x, e, b, w.engram orelse return error.EngramWeightsMissing, li, b.streams[a]);
     }
     if (std.mem.indexOfScalar(u32, c.dspark_targets.items(), w.layer)) |t| {
         const T: u32 = @intCast(c.dspark_targets.len);
-        var buf: [R]Ctx = undefined;
+        var buf: [ctx_.max_segs]Ctx = undefined;
         for (x.parts(&buf)) |*px| {
-            const taps = px.slot.taps orelse return error.TapsMissing;
+            const taps = px.slot.taps orelse continue;
             const streams = ctx_.plus(b.streams[a], @as(usize, px.r0) * 4 * c.hidden * 2);
             g.hcmean(&x.p.glue, e, streams, .{ .buf = taps, .off = t * c.hidden * 2 }, px.rows, c.hidden, T * c.hidden);
         }
     }
-    try layer.encode(x, e, w, .{ .x = b.streams[a], .pre = b.pres[a], .x_out = b.streams[1 - a], .pre_out = b.pres[1 - a] });
+    const can_fuse = inter_fuse and x.p.sioq != null and layer.isWide(c.hidden);
+    const pre_done = can_fuse and i > 0 and !is_engram;
+    const next_norm: ?@import("moe.zig").NextNorm = if (!can_fuse) null else if (i + 1 < m.layers.len) blk: {
+        const next_is_engram = std.mem.indexOfScalar(u32, c.engram_layers.items(), m.layers[i + 1].layer) != null;
+        break :blk if (next_is_engram) null else .{ .pre = b.pres[1 - a], .w = m.layers[i + 1].attn_norm, .hn = x.s.hn };
+    } else .{ .pre = b.pres[1 - a], .w = m.top.norm, .hn = b.hfn };
+    try layer.encode(x, e, w, .{
+        .x = b.streams[a],
+        .pre = b.pres[a],
+        .x_out = b.streams[1 - a],
+        .pre_out = b.pres[1 - a],
+        .pre_done = pre_done,
+        .next_norm = next_norm,
+    });
 }
 
 /// Engram's step on bf16 rows (the values engram's embed makes): act_quant first, then the projection; adds in place.
@@ -182,14 +286,19 @@ fn engram(x: *const Ctx, e: mtl.ComputeEncoder, b: *const Bufs, w: weights.Engra
     const p = &x.p.engram;
     const call = engramCall(x.c, x.rows);
     if (w.wkv.k != call.cols * eng.head or w.wkv.n != call.n) return error.BadEngramShape;
-    try eng.encodeAq(p, e, cv(eng.Ref, b.rows[li]), cv(eng.Ref, b.emb), call);
-    e.barrier();
-    // the projection on the MMA tile at the rows it takes (the same bits), else on the row kernel
-    const t = pipelines.fp8_tile;
-    const tc: t.Call = .{ .k = w.wkv.k, .n = w.wkv.n, .rows = x.rows, .out = .bf16 };
-    if (t.takes(tc, 1)) {
-        try t.encode(&x.p.tile, e, cv(t.Ref, b.emb), cv(t.Ref, w.wkv.w), cv(t.Ref, w.wkv.s), cv(t.Ref, b.ekv), tc, .{});
-    } else try eng.encodeWkv(p, e, cv(eng.Ref, b.emb), cv(eng.Ref, w.wkv.w), cv(eng.Ref, w.wkv.s), cv(eng.Ref, b.roots), cv(eng.Ref, b.ekv), call);
+    if (x.p.sioq != null) {
+        // Round-22c 0-ULP invariant bypass: skip encodeAq + barrier, fp8_rows (R=1..5) + fp8_tile (R=6..16) directly b.rows[li] -> b.ekv!
+        try x.proj(e, b.rows[li], w.wkv, b.ekv, false);
+    } else {
+        try eng.encodeAq(p, e, cv(eng.Ref, b.rows[li]), cv(eng.Ref, b.emb), call);
+        e.barrier();
+        // the projection on the MMA tile at the rows it takes (the same bits), else on the row kernel
+        const t = pipelines.fp8_tile;
+        const tc: t.Call = .{ .k = w.wkv.k, .n = w.wkv.n, .rows = x.rows, .out = .bf16 };
+        if (t.takes(tc, 1)) {
+            try t.encode(&x.p.tile, e, cv(t.Ref, b.emb), cv(t.Ref, w.wkv.w), cv(t.Ref, w.wkv.s), cv(t.Ref, b.ekv), tc, .{});
+        } else try eng.encodeWkv(p, e, cv(eng.Ref, b.emb), cv(eng.Ref, w.wkv.w), cv(eng.Ref, w.wkv.s), cv(eng.Ref, b.roots), cv(eng.Ref, b.ekv), call);
+    }
     e.barrier();
     try eng.encodeGate(p, e, cv(eng.Ref, streams), cv(eng.Ref, b.ekv), cv(eng.Ref, w.q), cv(eng.Ref, w.k), cv(eng.Ref, b.mask), cv(eng.Ref, b.gate), call);
     e.barrier();
@@ -199,13 +308,64 @@ fn engram(x: *const Ctx, e: mtl.ComputeEncoder, b: *const Bufs, w: weights.Engra
 
 /// The streams after the last layer collapsed by its pre mix, the final norm, the head: logits [rows][vocab] fp32.
 pub fn encodeHead(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs) !void {
+    return encodeHeadEx(x, e, m, b, false);
+}
+
+fn encodeHeadEx(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, pre_done: bool) !void {
     const c = x.c;
     const gp = &x.p.glue;
     const last = m.layers.len % 2;
-    cl.hcpre(x.p, e, b.streams[last], b.pres[last], b.hf, x.rows, c.hidden);
-    e.barrier();
-    g.rmsnorm(gp, e, b.hf, m.top.norm, b.hfn, x.rows, c.hidden, c.eps);
-    e.barrier();
+    const o = pipelines.fold;
+    if (!pre_done) {
+        if (x.p.sioq != null and c.hidden <= o.max_dim and c.hidden >= 256 and c.hidden % 32 == 0) {
+            if (x.prefill_batch) {
+                try o.prenormNoHReg(&x.p.fold, e, cv(o.Ref, b.streams[last]), cv(o.Ref, b.pres[last]), cv(o.Ref, m.top.norm), cv(o.Ref, b.hf), cv(o.Ref, b.hfn), cv(o.Ref, b.hfn), x.rows, c.hidden, c.eps);
+            } else {
+                try o.prenormNoH(&x.p.fold, e, cv(o.Ref, b.streams[last]), cv(o.Ref, b.pres[last]), cv(o.Ref, m.top.norm), cv(o.Ref, b.hf), cv(o.Ref, b.hfn), cv(o.Ref, b.hfn), x.rows, c.hidden, c.eps);
+            }
+        } else {
+            cl.hcpre(x.p, e, b.streams[last], b.pres[last], b.hf, x.rows, c.hidden);
+            e.barrier();
+            g.rmsnorm(gp, e, b.hf, m.top.norm, b.hfn, x.rows, c.hidden, c.eps);
+        }
+        e.barrier();
+    }
+    if (x.p.sioq) |*nx| {
+        if (nx.has_nax) {
+            var hbuf: [ctx_.max_segs]Ctx = undefined;
+            for (x.parts(&hbuf)) |*px| {
+                if (px.slot.dfly_hfn) |dh| {
+                    pipelines.sioq.encodeDfly2SaveHfn(nx, e, px.row(b.hfn, c.hidden * 2), dh, px.p0, px.rows, c.hidden);
+                }
+            }
+            if (x.cert_head != 0 and x.rows <= pipelines.sioq.max_cert_rows and c.vocab <= pipelines.sioq.max_cert_vocab and c.hidden % 32 == 0 and c.vocab % 32 == 0) {
+                if (m.top.fp4_w) |fw| {
+                    pipelines.sioq.encodeCertHeadEx(nx, e, b.hfn, m.top.head, fw, m.top.fp4_s.?, m.top.fp4_err.?, b.logits, c.hidden, c.vocab, x.rows, x.cert_head == 2, m.top.cert_is_i8);
+                    return;
+                }
+            }
+            if (x.rows <= R and c.hidden % 32 == 0 and c.vocab % 32 == 0) {
+                // Round-5/8/15/44 0-ULP invariant M5 NAX bfloat x bfloat lm_head across ALL R = 1..max_rows!
+                pipelines.sioq.encodeL0Bf16DecF32(nx, e, b.hfn, m.top.head, b.logits, c.hidden, c.vocab, x.rows);
+                if (x.topk_cand_k > 0 and x.rows <= pipelines.sioq.max_cert_rows) {
+                    e.barrier();
+                    pipelines.sioq.encodeDsv41TopkCandExtract(nx, e, b.logits, x.rows, c.vocab, x.topk_cand_k);
+                }
+                return;
+            }
+        } else {
+            if (x.rows >= 16 and c.hidden >= 32) {
+                try pipelines.mv_mma.encode(&x.p.mv_mma, e, cv(pipelines.mv_mma.Ref, b.hfn), cv(pipelines.mv_mma.Ref, m.top.head), cv(pipelines.mv_mma.Ref, b.logits), .{ .k = c.hidden, .n = c.vocab, .rows = x.rows, .out = .f32 });
+            } else {
+                try g.mv(gp, e, b.hfn, m.top.head, b.logits, x.rows, c.hidden, c.vocab, true);
+            }
+            if (x.topk_cand_k > 0 and x.rows <= pipelines.sioq.max_cert_rows) {
+                e.barrier();
+                pipelines.sioq.encodeDsv41TopkCandExtract(nx, e, b.logits, x.rows, c.vocab, x.topk_cand_k);
+            }
+            return;
+        }
+    }
     try g.mv(gp, e, b.hfn, m.top.head, b.logits, x.rows, c.hidden, c.vocab, true);
 }
 
@@ -216,14 +376,17 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs) !v
     segs.declare(x, e);
     try encodeEmbed(x, e, m, b);
     e.barrier();
-    for (0..m.layers.len) |i| try encodeLayer(x, e, m, b, i);
-    try encodeHead(x, e, m, b);
+    // R39.1: Inter-layer fused `combpostPrenormNoH` (eliminates 38 barriers + 38 prenorm launches; configurable via TF_DSV41_INTER_FUSE_MIN).
+    const inter_fuse = x.prefill_batch or x.rows >= interFuseMinRows();
+    for (0..m.layers.len) |i| try encodeLayerEx(x, e, m, b, i, inter_fuse);
+    const head_pre_done = inter_fuse and x.p.sioq != null and layer.isWide(x.c.hidden) and m.layers.len > 0;
+    try encodeHeadEx(x, e, m, b, head_pre_done);
 }
 
 /// Command buffers a round of `run` is cut into: the GPU runs one while the host encodes the next.
 pub const buffers = 5;
-/// Layers in a round's first command buffer, so the GPU starts after encoding only these.
-pub const first_layers = 1;
+/// Layers in a round's first command buffer, giving the GPU 4 layers (~6 ms) of runway while the host encodes cb 1..4.
+pub const first_layers = 4;
 
 /// The end of the command buffer starting at layer `lo` of `n`: `first_layers`, then the rest in even parts.
 pub fn chunkEnd(lo: usize, n: usize) usize {
@@ -269,7 +432,7 @@ pub fn runTimed(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs, h: Hooks,
         };
         const cb = q.commandBuffer();
         const e = cb.compute(.concurrent);
-        segs.declare(x, e);
+        segs.declareRange(x, e, lo, hi);
         const ok = encodeRange(x, e, m, b, lo, hi);
         e.end();
         ok catch |err| {
@@ -324,11 +487,15 @@ fn encodeRange(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, l
         try encodeEmbed(x, e, m, b);
         e.barrier();
     }
-    for (lo..hi) |i| try encodeLayer(x, e, m, b, i);
-    if (hi == m.layers.len) try encodeHead(x, e, m, b);
+    const inter_fuse = x.prefill_batch or x.rows >= interFuseMinRows();
+    for (lo..hi) |i| try encodeLayerEx(x, e, m, b, i, inter_fuse);
+    if (hi == m.layers.len) {
+        const head_pre_done = inter_fuse and x.p.sioq != null and layer.isWide(x.c.hidden) and m.layers.len > 0;
+        try encodeHeadEx(x, e, m, b, head_pre_done);
+    }
 }
 
-test "a round's command buffers: one layer, then four even parts of the rest" {
+test "a round's command buffers: four first layers, then four even parts of the rest" {
     var lo: usize = 0;
     var ends: [8]usize = undefined;
     var n: usize = 0;
@@ -336,7 +503,7 @@ test "a round's command buffers: one layer, then four even parts of the rest" {
         lo = chunkEnd(lo, 43);
         ends[n] = lo;
     }
-    try std.testing.expectEqualSlices(usize, &.{ 1, 12, 23, 34, 43 }, ends[0..n]);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 14, 24, 34, 43 }, ends[0..n]);
     try std.testing.expectEqual(@as(usize, 1), chunkEnd(0, 1));
 }
 

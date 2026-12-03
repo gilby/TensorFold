@@ -10,8 +10,8 @@ pub fn takes(rank: u32) bool {
 /// Threadgroups an ask's search of the vocabulary is cut into.
 pub const parts = 256;
 const simdgroups = 8;
-/// Rows of a launch (the drafter's 16).
-const R = 16;
+/// Rows of a launch (imported from pipelines.max_rows).
+const R = @import("pipelines.zig").max_rows;
 
 pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 const Args = extern struct { vocab: u32, rows: u32, step: u32, parts: u32, dim: u32 };
@@ -20,6 +20,7 @@ pub const Pipelines = struct {
     z: mtl.Pipeline,
     pick: mtl.Pipeline,
     hid: mtl.Pipeline,
+    cand_top64: mtl.Pipeline,
 
     /// The kernels of a head of `rank` (`takes`).
     pub fn load(device: mtl.Device, rank: u32) !Pipelines {
@@ -32,13 +33,16 @@ pub const Pipelines = struct {
         errdefer z.deinit();
         const pick = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&pb, "tf_dsv41_markov_pick_{d}", .{rank / 32}), false);
         errdefer pick.deinit();
-        return .{ .z = z, .pick = pick, .hid = try mtl.Pipeline.init(device, lib, "tf_dsv41_markov_hid", false) };
+        const hid = try mtl.Pipeline.init(device, lib, "tf_dsv41_markov_hid", false);
+        errdefer hid.deinit();
+        return .{ .z = z, .pick = pick, .hid = hid, .cand_top64 = try mtl.Pipeline.init(device, lib, "tf_dsv41_cand_top64", false) };
     }
 
     pub fn deinit(p: *Pipelines) void {
         p.z.deinit();
         p.pick.deinit();
         p.hid.deinit();
+        p.cand_top64.deinit();
     }
 };
 
@@ -79,7 +83,12 @@ pub const Out = struct {
     const ps_at = asks_at + @sizeOf(Ask) * R;
     const pz_at = ps_at + 4 * R * parts;
     const pid_at = pz_at + 4 * R * parts;
-    const bytes = pid_at + 4 * R * parts;
+    /// R70.1a: GPU top-64 candidate outputs for sampled top_k/top_p/min_p passes (`cand_ids`, `cand_vals`, `cand_ok`)
+    pub const cand_max_k = 64;
+    const cand_ids_at = pid_at + 4 * R * parts;
+    const cand_vals_at = cand_ids_at + 4 * R * cand_max_k;
+    const cand_ok_at = cand_vals_at + 4 * R * cand_max_k;
+    const bytes = cand_ok_at + R;
 
     pub fn init(device: mtl.Device) !Out {
         const buf = try device.buffer(bytes, mtl.ResourceOptions.shared);
@@ -104,7 +113,31 @@ pub const Out = struct {
     pub fn conf(o: *const Out, n: usize) []const f32 {
         return @as([]const f32, @alignCast(std.mem.bytesAsSlice(f32, o.buf.contents()[conf_at..][0 .. 4 * R])))[0..n];
     }
+
+    pub fn candIds(o: *const Out, rows: usize, k: usize) []const i32 {
+        return @as([]const i32, @alignCast(std.mem.bytesAsSlice(i32, o.buf.contents()[cand_ids_at..][0 .. 4 * rows * k])));
+    }
+
+    pub fn candVals(o: *const Out, rows: usize, k: usize) []const f32 {
+        return @as([]const f32, @alignCast(std.mem.bytesAsSlice(f32, o.buf.contents()[cand_vals_at..][0 .. 4 * rows * k])));
+    }
+
+    pub fn candOk(o: *const Out, rows: usize) []const u8 {
+        return o.buf.contents()[cand_ok_at..][0..rows];
+    }
 };
+
+/// R70.1a: GPU exact top-k (k <= 64) candidate extractor for `rows` logit rows.
+pub fn encodeCandTop64(p: *const Pipelines, e: mtl.ComputeEncoder, o: *const Out, logits: Ref, vocab: u32, rows: u32, k: u32) void {
+    const a: extern struct { vocab: u32, k: u32 } = .{ .vocab = vocab, .k = k };
+    e.setPipeline(p.cand_top64);
+    e.setValue(a, 0);
+    e.setBuffer(logits.buf, logits.off, 1);
+    e.setBuffer(o.buf, Out.cand_ids_at, 2);
+    e.setBuffer(o.buf, Out.cand_vals_at, 3);
+    e.setBuffer(o.buf, Out.cand_ok_at, 4);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
 
 /// The chain of `asks` asks of `rows` drafts (each ask's anchor its first row of `ids`), barriers between the steps.
 pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, t: *const Tables, o: *const Out, logits: Ref, hf: Ref, ids: Ref, vocab: u32, dim: u32, asks: u32, rows: u32) void {

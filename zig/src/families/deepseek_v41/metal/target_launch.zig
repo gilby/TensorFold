@@ -18,6 +18,15 @@ pub const Run = struct { kv: *const kv.Slot, ids: []const u32, start: u32, lookb
 
 /// One launch of the decode forward over the runs' rows, in order (at most R rows).
 pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*round_prof.Round) !void {
+    return runEx(t, runs, group, rec, false);
+}
+
+/// R33.1: Batch-size-invariant M5 NAX short-prompt prefill launch (0-ULP identical for 1..16 prompts / 1..448 rows).
+pub fn runPrefillBatch(t: *Target, runs: []const Run) !void {
+    return runEx(t, runs, &.{}, null, true);
+}
+
+fn runEx(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*round_prof.Round, prefill_batch: bool) !void {
     const e = t.env;
     const c = e.c;
     var pieces: [R]forward.Piece = undefined;
@@ -36,7 +45,49 @@ pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*r
     if (look_up) |l| forward.prefetchRows(pieces[0..runs.len], l);
     try e.s.writeSpans(c, spans[0..runs.len]);
     if (rec) |r| r.lap(.prepare);
-    const x: ctx_.Ctx = .{ .c = c, .p = e.p, .s = e.s, .slot = segs[0].slot, .tables = e.tables, .p0 = segs[0].p0, .rows = r0, .segs = segs[0..runs.len] };
+    const cert_mode: u2 = blk: {
+        if (group.len > 0 and r0 >= 1 and r0 <= pipelines.sioq.max_cert_rows) {
+            if (e.p.sioq) |*nx| {
+                if (e.model.top.fp4_w != null and c.vocab <= pipelines.sioq.max_cert_vocab and pipelines.sioq.certAdaptiveOk(nx)) {
+                    const no_cert = if (std.c.getenv("DSV41_NO_CERT_HEAD")) |v| v[0] != '0' else false;
+                    const env_ok = !no_cert and (if (std.c.getenv("TF_DSV41_CERT_HEAD")) |v| v[0] != '0' else true);
+                    if (env_ok) {
+                        var all_greedy = true;
+                        for (group) |sg| if (sg.sampling) |smp| if (smp.temperature > 0) {
+                            all_greedy = false;
+                        };
+                        if (all_greedy) break :blk if (t.behind != null) @as(u2, 2) else @as(u2, 1);
+                    }
+                }
+            }
+        }
+        break :blk 0;
+    };
+    const topk_cand_k: u32 = blk_tk: {
+        if (!prefill_batch and cert_mode == 0 and group.len > 0 and r0 >= 1 and r0 <= pipelines.sioq.max_cert_rows) {
+            if (e.p.sioq) |*nx| {
+                if (nx.use_gpu_topk_sample and c.hidden % 32 == 0 and c.vocab % 32 == 0) {
+                    var max_k: u32 = 1;
+                    var ok = true;
+                    for (group) |sg| {
+                        if (sg.sampling) |smp| {
+                            if (smp.temperature > 0) {
+                                if (smp.top_k > 0 and smp.top_k <= 64) {
+                                    max_k = @max(max_k, @min(smp.top_k + 8, @as(u32, pipelines.sioq.sample_cand_stride)));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (ok) break :blk_tk max_k;
+                }
+            }
+        }
+        break :blk_tk 0;
+    };
+    const x: ctx_.Ctx = .{ .c = c, .p = e.p, .s = e.s, .slot = segs[0].slot, .tables = e.tables, .p0 = segs[0].p0, .rows = r0, .segs = segs[0..runs.len], .cert_head = if (prefill_batch) 0 else cert_mode, .topk_cand_k = topk_cand_k, .prefill_batch = prefill_batch };
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     var hook: Hook = .{ .t = t, .group = group, .pieces = pieces[0..runs.len], .look_up = look_up };
@@ -58,8 +109,12 @@ const Hook = struct {
     fn then(ctx: *anyopaque) void {
         const h: *Hook = @ptrCast(@alignCast(ctx));
         const b = h.t.behind.?;
-        const tb = h.t.slots[h.group[0].slot].kv.taps orelse return;
-        b.queue(b.ctx, h.group, h.t.b.logits.buf, h.t.b.logits.off, tb);
+        if (h.group.len == 0 or h.group.len > 64) return;
+        var tbs: [64]mtl.Buffer = undefined;
+        for (h.group, 0..) |g, i| {
+            tbs[i] = h.t.slots[g.slot].kv.taps orelse return;
+        }
+        b.queue(b.ctx, h.group, h.t.b.logits.buf, h.t.b.logits.off, tbs[0..h.group.len]);
     }
 };
 

@@ -64,12 +64,25 @@ pub const Params = struct {
     pub fn of(smp: ?Sampling, p: u64) Params {
         const s = smp orelse return .{ .pos0 = p + 1 };
         if (s.temperature <= 0.0) return .{ .pos0 = p + 1 };
+        // R70.2 (ashhart/TensorFold#5734): TF_DSV41_DRAFT_NOISE=0 proposes mode-seeking greedy drafts
+        // (verified losslessly by the target's exact sampled distribution, KL = 0.0), while retaining
+        // target filter knobs for tree sibling pricing (`filterSampling`).
+        const draft_noise_off = if (std.c.getenv("TF_DSV41_DRAFT_NOISE")) |v| v[0] == '0' and v[1] == 0 else false;
+        if (draft_noise_off) return .{ .pos0 = p + 1, .top_k = s.top_k, .sampled = false, .temperature = s.temperature, .top_p = s.top_p, .min_p = s.min_p };
         return .{ .seed = s.seed & ((@as(u64, 1) << 63) - 1), .pos0 = p + 1, .top_k = s.top_k, .sampled = true, .temperature = s.temperature, .top_p = s.top_p, .min_p = s.min_p };
     }
 
     pub fn sampling(p: Params) ?Sampling {
         if (!p.sampled) return null;
         return .{ .seed = p.seed, .temperature = p.temperature, .top_k = p.top_k, .top_p = p.top_p, .min_p = p.min_p };
+    }
+
+    pub fn filterSampling(p: Params) ?Sampling {
+        if (p.sampled) return p.sampling();
+        if (p.top_k > 0 or p.temperature != 1.0 or (p.top_p > 0.0 and p.top_p < 1.0) or p.min_p > 0.0) {
+            return .{ .seed = p.seed, .temperature = p.temperature, .top_k = p.top_k, .top_p = p.top_p, .min_p = p.min_p };
+        }
+        return null;
     }
 };
 
@@ -278,12 +291,12 @@ fn candidatesWith(best: []Ranked, logits: []const f32, id0: u32, ids: []i32, val
             i += 1;
         }
     }
-    for (ids[0..k], vals[0..k], best[0..k]) |*o, *v, r| {
+    for (ids[0..n], vals[0..n], best[0..n]) |*o, *v, r| {
         o.* = @intCast(r.id + id0);
         v.* = r.value;
     }
-    @memset(ids[k..], -1);
-    @memset(vals[k..], -std.math.inf(f32));
+    @memset(ids[n..], -1);
+    @memset(vals[n..], -std.math.inf(f32));
 }
 
 test "candidates of several rows on threads == each row alone" {
@@ -307,7 +320,9 @@ test "candidates of several rows on threads == each row alone" {
 }
 
 /// Value `v` of id `i` into the ranked list `best` holding `n` (full at best.len: only one ranked before its last).
+/// P2-06: Skip NaN values to match GPU `tf_dsv41_cand_top64` and avoid poisoning the SIMD threshold `best[k-1]`.
 inline fn take(best: []Ranked, n: *usize, v: f32, i: usize) void {
+    if (std.math.isNan(v)) return;
     const k = best.len;
     const r: Ranked = .{ .value = v, .id = @intCast(i) };
     if (n.* == k) {
@@ -370,9 +385,14 @@ test "candidates: rows with NaN, infinities and long ties == a stable full sort,
         var ids: [64]i32 = undefined;
         var vals: [64]f32 = undefined;
         try candidates(a, logits, 3, &ids, &vals);
-        for (want[0..k], ids[0..k], vals[0..k]) |r, i, v| {
+        for (want[0..n], ids[0..n], vals[0..n]) |r, i, v| {
             try std.testing.expectEqual(@as(i32, @intCast(r.id + 3)), i);
             try std.testing.expectEqual(@as(u32, @bitCast(r.value)), @as(u32, @bitCast(v)));
+            try std.testing.expect(!std.math.isNan(v));
+        }
+        for (ids[n..], vals[n..]) |i, v| {
+            try std.testing.expectEqual(@as(i32, -1), i);
+            try std.testing.expectEqual(-std.math.inf(f32), v);
         }
     }
 }

@@ -19,6 +19,20 @@ pub const Chunk = struct {
         ch.live = true;
     }
 
+    /// R80.3 (H7): Switch open command buffer to a concurrent compute encoder (zero extra CB, zero sync).
+    pub fn switchConcurrent(ch: *Chunk) mtl.ComputeEncoder {
+        ch.e.end();
+        ch.e = ch.cbs[ch.n - 1].compute(.concurrent);
+        return ch.e;
+    }
+
+    /// R80.3 (H7): Return open command buffer to a serial compute encoder.
+    pub fn switchSerial(ch: *Chunk) mtl.ComputeEncoder {
+        ch.e.end();
+        ch.e = ch.cbs[ch.n - 1].compute(.serial);
+        return ch.e;
+    }
+
     pub fn close(ch: *Chunk) void {
         ch.e.end();
         ch.at[ch.n - 1] = mtl.clock.seconds();

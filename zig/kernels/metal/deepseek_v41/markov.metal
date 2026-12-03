@@ -168,3 +168,200 @@ TF_MK(1)
 TF_MK(2)
 TF_MK(4)
 TF_MK(8)
+
+// R70.1a: Exact GPU top-K (K <= 64) candidate extractor per logit row, matching host.dspark.candidateRows bit-for-bit.
+// Uses two 8-bit radix passes over order-preserving float keys (1 KiB TG hist) + 256-thread parallel rank-sort.
+// Writes status[row] = 1 on success, or 0 if >256 elements tie in the boundary 16-bit bucket (CPU exact fallback).
+struct TfCandArgs {
+  uint vocab;
+  uint k;
+};
+
+inline bool tf_cand_isnan(float v) {
+  const uint u = as_type<uint>(v);
+  return (u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u;
+}
+
+inline uint tf_cand_ord(float v) {
+  uint u = as_type<uint>(v);
+  if (u == 0x80000000u) u = 0u;
+  return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
+}
+
+[[max_total_threads_per_threadgroup(256)]] kernel void tf_dsv41_cand_top64(
+    constant TfCandArgs& a [[buffer(0)]],
+    device const float* logits [[buffer(1)]],
+    device int* out_ids [[buffer(2)]],
+    device float* out_vals [[buffer(3)]],
+    device uchar* out_ok [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint tg_hist[256];
+  threadgroup uint tg_b0;
+  threadgroup uint tg_above0;
+  threadgroup uint tg_thresh;
+  threadgroup uint tg_shift;
+  threadgroup uint tg_above1;
+  threadgroup uint tg_total;
+  threadgroup atomic_uint tg_cnt;
+  threadgroup float tg_val[256];
+  threadgroup uint tg_id[256];
+
+  const uint V = a.vocab;
+  if (a.k == 0u || a.k > 256u) {
+    if (tid == 0u) out_ok[row] = 0u;
+    return;
+  }
+  const uint K = min(a.k, V);
+  if (K == 0u) {
+    if (tid == 0u) out_ok[row] = 0u;
+    return;
+  }
+  device const float* src = logits + ulong(row) * ulong(V);
+
+  // Pass 1a: top-byte histogram of order-preserving float key
+  atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = tid; i < V; i += 256u) {
+    const float v = src[i];
+    if (!tf_cand_isnan(v)) {
+      atomic_fetch_add_explicit(&tg_hist[tf_cand_ord(v) >> 24u], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint cum = 0u;
+    uint b0 = 0u;
+    uint above = 0u;
+    for (int b = 255; b >= 0; --b) {
+      const uint c = atomic_load_explicit(&tg_hist[uint(b)], memory_order_relaxed);
+      if (cum + c >= K) {
+        b0 = uint(b);
+        above = cum;
+        break;
+      }
+      cum += c;
+    }
+    tg_b0 = b0;
+    tg_above0 = above;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Pass 1b: second-byte histogram inside boundary bucket tg_b0
+  atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint b0 = tg_b0;
+  for (uint i = tid; i < V; i += 256u) {
+    const float v = src[i];
+    if (!tf_cand_isnan(v)) {
+      const uint ord = tf_cand_ord(v);
+      if ((ord >> 24u) == b0) {
+        atomic_fetch_add_explicit(&tg_hist[(ord >> 16u) & 0xFFu], 1u, memory_order_relaxed);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint cum = tg_above0;
+    uint b1 = 0u;
+    uint above1 = tg_above0;
+    uint tot = 0u;
+    for (int b = 255; b >= 0; --b) {
+      const uint c = atomic_load_explicit(&tg_hist[uint(b)], memory_order_relaxed);
+      if (cum + c >= K) {
+        b1 = uint(b);
+        above1 = cum;
+        tot = cum + c;
+        break;
+      }
+      cum += c;
+    }
+    tg_thresh = (b0 << 8u) | b1;
+    tg_shift = 16u;
+    tg_above1 = above1;
+    tg_total = tot;
+    atomic_store_explicit(&tg_cnt, 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Pass 1c (rare): if the 16-bit boundary bucket is dense (> 256 candidates), refine to 24-bit
+  if (tg_total > 256u) {
+    atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t16 = tg_thresh;
+    for (uint i = tid; i < V; i += 256u) {
+      const float v = src[i];
+      if (!tf_cand_isnan(v)) {
+        const uint ord = tf_cand_ord(v);
+        if ((ord >> 16u) == t16) {
+          atomic_fetch_add_explicit(&tg_hist[(ord >> 8u) & 0xFFu], 1u, memory_order_relaxed);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      uint cum = tg_above1;
+      uint b2 = 0u;
+      uint tot = 0u;
+      for (int b = 255; b >= 0; --b) {
+        const uint c = atomic_load_explicit(&tg_hist[uint(b)], memory_order_relaxed);
+        cum += c;
+        if (cum >= K) {
+          b2 = uint(b);
+          tot = cum;
+          break;
+        }
+      }
+      tg_thresh = (t16 << 8u) | b2;
+      tg_shift = 8u;
+      tg_total = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tg_total == 0u || tg_total > 256u) {
+    if (tid == 0u) out_ok[row] = 0u;
+    return;
+  }
+
+  // Pass 2: collect all <= 256 candidates >= tg_thresh into TG SRAM
+  const uint thr = tg_thresh;
+  const uint sh = tg_shift;
+  for (uint i = tid; i < V; i += 256u) {
+    const float v = src[i];
+    if (!tf_cand_isnan(v) && (tf_cand_ord(v) >> sh) >= thr) {
+      const uint slot = atomic_fetch_add_explicit(&tg_cnt, 1u, memory_order_relaxed);
+      if (slot < 256u) {
+        tg_val[slot] = v;
+        tg_id[slot] = i;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint cnt = atomic_load_explicit(&tg_cnt, memory_order_relaxed);
+  if (cnt < K || cnt > 256u) {
+    if (tid == 0u) out_ok[row] = 0u;
+    return;
+  }
+
+  // Parallel rank-sort across 256 threads: exact (val desc, id asc) tie-breaking
+  if (tid < cnt) {
+    const float mv = tg_val[tid];
+    const uint mi = tg_id[tid];
+    uint rank = 0u;
+    for (uint j = 0u; j < cnt; ++j) {
+      const float ov = tg_val[j];
+      if (ov > mv || (ov == mv && tg_id[j] < mi)) rank += 1u;
+    }
+    if (rank < K) {
+      out_ids[ulong(row) * ulong(a.k) + ulong(rank)] = int(mi);
+      out_vals[ulong(row) * ulong(a.k) + ulong(rank)] = mv;
+    }
+  }
+  if (tid < a.k && tid >= K) {
+    out_ids[ulong(row) * ulong(a.k) + ulong(tid)] = -1;
+    out_vals[ulong(row) * ulong(a.k) + ulong(tid)] = -INFINITY;
+  }
+  if (tid == 0u) out_ok[row] = 1u;
+}

@@ -251,13 +251,13 @@ pub fn boot(gpa: Allocator, io: std.Io, d: Device, dir: []const u8, k: calib_env
     var line: [512]u8 = undefined;
     var wr = std.Io.Writer.fixed(&line);
     var first = true;
-    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32 }) |r| if (r <= got.costs.verify.len) {
+    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32, 48, 64 }) |r| if (r <= got.costs.verify.len) {
         wr.print("{s}{d}", .{ if (first) "" else "/", r }) catch {};
         first = false;
     };
     wr.writeAll(" rows ") catch {};
     first = true;
-    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32 }) |r| if (r <= got.costs.verify.len) {
+    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32, 48, 64 }) |r| if (r <= got.costs.verify.len) {
         wr.print("{s}{d:.1}", .{ if (first) "" else ", ", got.costs.windowMs(r) }) catch {};
         first = false;
     };

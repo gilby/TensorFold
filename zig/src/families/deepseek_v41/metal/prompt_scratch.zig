@@ -41,8 +41,9 @@ pub const Rec = struct {
 
 pub const Scratch = struct {
     buf: mtl.Buffer = undefined,
-    /// rows a chunk carries, index rows scored at once, the scores' width (positions) and candidate blocks a row
+    /// rows a pass carries (`PF_PASS_SIZE`, e.g. 16384), attention/dense micro-slab rows (`<= 4096`), index rows, keys, blocks
     rows: u32 = 0,
+    slab: u32 = 0,
     ix_rows: u32 = 0,
     keys: u32 = 0,
     blocks: u32 = 0,
@@ -113,12 +114,18 @@ pub const Scratch = struct {
 
     /// Buffers for chunks of up to `rows` rows; `limit` positions bound the index scores, scored `ix_rows` at a time.
     pub fn init(device: mtl.Device, c: *const Config, rows: u32, ix_rows: u32, limit: u32) !Scratch {
-        if (rows == 0 or ix_rows == 0) return error.BadRows;
+        return initSlab(device, c, rows, rows, ix_rows, limit);
+    }
+
+    /// R29.1: Streamed-scratch prompt buffers: `rows` pass rows for MoE (`16384`), `slab` micro-slab rows for attention/dense (`4096`).
+    pub fn initSlab(device: mtl.Device, c: *const Config, rows: u32, slab_in: u32, ix_rows: u32, limit: u32) !Scratch {
+        if (rows == 0 or slab_in == 0 or ix_rows == 0) return error.BadRows;
         var s: Scratch = .{ .units = xm.units(device) };
-        const size = s.layout(c, rows, ix_rows, limit);
+        const slab = @min(rows, slab_in);
+        const size = s.layout(c, rows, slab, ix_rows, limit);
         s.buf = try device.buffer(size, mtl.ResourceOptions.shared);
         @memset(s.buf.contents()[0..size], 0);
-        _ = s.layout(c, rows, ix_rows, limit);
+        _ = s.layout(c, rows, slab, ix_rows, limit);
         @memset(s.f32s(s.ones, rows * c.topk), 1);
         const iota = s.i32s(s.meta, s.rec.ints)[s.rec.iota..];
         for (iota, 0..) |*v, i| v.* = @intCast(i);
@@ -129,7 +136,7 @@ pub const Scratch = struct {
         s.buf.deinit();
     }
 
-    fn layout(s: *Scratch, c: *const Config, rows: u32, ix_rows: u32, limit: u32) usize {
+    fn layout(s: *Scratch, c: *const Config, rows: u32, slab: u32, ix_rows: u32, limit: u32) usize {
         var off: usize = 0;
         const L = struct {
             fn take(sc: *Scratch, o: *usize, len: usize) Ref {
@@ -139,6 +146,7 @@ pub const Scratch = struct {
             }
         };
         const R: usize = rows;
+        const S: usize = slab;
         const H: usize = c.hidden;
         const D: usize = c.head_dim;
         const QL: usize = c.q_lora;
@@ -146,41 +154,47 @@ pub const Scratch = struct {
         const IX: usize = @as(usize, c.index_heads) * c.index_dim;
         const W: usize = c.expert_width;
         const P: usize = @as(usize, rows) * c.topk;
-        const xb = xm.bytes(.{ .rows = rows, .k = c.hidden, .n = c.expert_width, .experts = c.experts }, s.units);
+        const xb_pass = xm.bytes(.{ .rows = rows, .k = c.hidden, .n = c.expert_width, .experts = c.experts }, s.units);
+        const xb_slab = xm.bytes(.{ .rows = slab, .k = c.hidden, .n = c.expert_width, .experts = c.experts }, s.units);
         s.rows = rows;
-        s.ix_rows = @min(ix_rows, rows);
+        s.slab = slab;
+        s.ix_rows = @min(ix_rows, slab);
         s.keys = limit;
         s.blocks = std.mem.alignForward(u32, (limit + 7) / 8, 4);
         s.rec = Rec.of(R);
-        inline for (.{ "h", "hn", "hq", "aout", "h2", "hn2", "hq2", "sout", "mout" }) |f| @field(s, f) = L.take(s, &off, R * H * 2);
-        inline for (.{ "qa", "qr", "qrq" }) |f| @field(s, f) = L.take(s, &off, R * QL * 2);
-        inline for (.{ "q", "qrope", "o", "oq" }) |f| @field(s, f) = L.take(s, &off, R * QH * 2);
-        inline for (.{ "kv", "kvn", "kvr", "lat", "latn", "latr" }) |f| @field(s, f) = L.take(s, &off, R * D * 2);
-        s.lin = L.take(s, &off, (back + R) * D * 2);
-        inline for (.{ "cf", "cg" }) |f| @field(s, f) = L.take(s, &off, R * D * 4);
-        inline for (.{ "ik", "ikn", "ikr" }) |f| @field(s, f) = L.take(s, &off, R * c.index_dim * 2);
-        inline for (.{ "ixq", "ixqr" }) |f| @field(s, f) = L.take(s, &off, R * IX * 2);
-        s.ixqc = L.take(s, &off, R * IX / 2);
-        s.ixqs = L.take(s, &off, R * IX / 32);
-        s.ixw = L.take(s, &off, R * c.index_heads * 2);
+        // Slab-local attention/dense buffers (stay <= 4K rows -> cache-warm, zero L2/SLC blowup!)
+        inline for (.{ "h", "hn", "hq", "aout" }) |f| @field(s, f) = L.take(s, &off, S * H * 2);
+        inline for (.{ "qa", "qr", "qrq" }) |f| @field(s, f) = L.take(s, &off, S * QL * 2);
+        inline for (.{ "q", "qrope", "o", "oq" }) |f| @field(s, f) = L.take(s, &off, S * QH * 2);
+        inline for (.{ "kv", "kvn", "kvr", "lat", "latn", "latr" }) |f| @field(s, f) = L.take(s, &off, S * D * 2);
+        s.lin = L.take(s, &off, (back + S) * D * 2);
+        inline for (.{ "cf", "cg" }) |f| @field(s, f) = L.take(s, &off, S * D * 4);
+        inline for (.{ "ik", "ikn", "ikr" }) |f| @field(s, f) = L.take(s, &off, S * c.index_dim * 2);
+        inline for (.{ "ixq", "ixqr" }) |f| @field(s, f) = L.take(s, &off, S * IX * 2);
+        s.ixqc = L.take(s, &off, S * IX / 2);
+        s.ixqs = L.take(s, &off, S * IX / 32);
+        s.ixw = L.take(s, &off, S * c.index_heads * 2);
         s.scores = L.take(s, &off, @as(usize, s.ix_rows) * s.keys * 4);
         s.bscore = L.take(s, &off, @as(usize, s.ix_rows) * s.blocks * 4);
+        s.oa = L.take(s, &off, S * @as(usize, c.o_groups) * c.o_lora * 2);
+        s.ob = L.take(s, &off, S * @as(usize, c.o_groups) * c.o_lora * 2);
+        // R80.1 (mega_mhc): pass-wide mix_a (+0.75 MB) so layer L combpost can precompute layer L+1 mix_a across all R rows!
+        for (&s.mix_a, [3]usize{ 16, 16, 64 }) |*m, n| m.* = L.take(s, &off, R * n);
+        // Pass-wide buffers persisted across slabs (shared across layers or consumed by full-pass 16K MoE!)
         s.cmask = L.take(s, &off, R * s.blocks);
         s.sel = L.take(s, &off, R * attn.max_selected * 4);
-        s.oa = L.take(s, &off, R * @as(usize, c.o_groups) * c.o_lora * 2);
-        s.ob = L.take(s, &off, R * @as(usize, c.o_groups) * c.o_lora * 2);
+        inline for (.{ "h2", "hn2", "hq2", "sout", "mout" }) |f| @field(s, f) = L.take(s, &off, R * H * 2);
         s.x1 = L.take(s, &off, R * 4 * H * 2);
-        for (&s.mix_a, [3]usize{ 16, 16, 64 }) |*m, n| m.* = L.take(s, &off, R * n);
         for (&s.mix_f, [3]usize{ 16, 16, 64 }) |*m, n| m.* = L.take(s, &off, R * n);
         s.logits = L.take(s, &off, R * @as(usize, c.experts) * 4);
         inline for (.{ "picks", "wts" }) |f| @field(s, f) = L.take(s, &off, R * c.topk * 4);
         s.ones = L.take(s, &off, P * 4);
         s.image = L.take(s, &off, R);
         for (&s.plan, [4]usize{ 12 * P, 4, 4 * P, 4 * P }) |*m, n| m.* = L.take(s, &off, n);
-        s.xtiles = L.take(s, &off, xb[0]);
-        s.xcodes = L.take(s, &off, xb[1]);
-        s.xscales = L.take(s, &off, xb[2]);
-        s.xdq = L.take(s, &off, xb[5]);
+        s.xtiles = L.take(s, &off, xb_pass[0]);
+        s.xcodes = L.take(s, &off, xb_slab[1]);
+        s.xscales = L.take(s, &off, xb_slab[2]);
+        s.xdq = L.take(s, &off, xb_slab[5]);
         s.act = L.take(s, &off, P * W * 2);
         s.eout = L.take(s, &off, P * H * 2);
         s.yr = L.take(s, &off, R * H * 4);
@@ -226,7 +240,8 @@ pub const Scratch = struct {
             m[k.wdest + 2 * r] = @intCast(w[0]);
             m[k.wdest + 2 * r + 1] = @intCast(w[1]);
             m[k.tdest + r] = @intCast(pos % cap);
-            const meta = attn.Meta{ .pos = @intCast(pos), .wofs = back, .wbase = @intCast(a), .cofs = 0, .ncomp = 0 };
+            const slab_base: u32 = a + (@as(u32, @intCast(r)) / s.slab) * s.slab;
+            const meta = attn.Meta{ .pos = @intCast(pos), .wofs = back, .wbase = @intCast(slab_base), .cofs = 0, .ncomp = 0 };
             var comp = meta;
             comp.ncomp = attn.max_selected;
             @memcpy(m[k.swa + 8 * r ..][0..8], @as(*const [8]i32, @ptrCast(&meta)));

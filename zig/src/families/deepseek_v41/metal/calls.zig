@@ -26,6 +26,18 @@ pub fn hcmix(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: [3]Ref, out:
     hcm.mix(&p.hc, e, cv(hcm.Ref, x), refs3(w, hcm.Ref), refs3(out, hcm.Ref), rows, h);
 }
 
+/// Round-24 / R58.1: M5 NAX `hc_mix_nax` (`BM=64, BK=128`) for `rows >= 512` on SIOQ, else `hc_mix_sgm`.
+pub fn hcmixTiled(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: [3]Ref, out: [3]Ref, rows: u32, h: Hc) void {
+    if (rows == 0) return;
+    if (p.sioq) |*nx| {
+        if (nx.hc_nax_mode != .off and rows >= 512 and (h.dim & 127) == 0) {
+            pipelines.sioq.encodeL0Dsv41HcMixNax(nx, e, x, w, out, rows, h.dim, h.iters, h.eps, h.hc_eps, h.alpha);
+            return;
+        }
+    }
+    hcm.mixTiled(&p.hc, e, cv(hcm.Ref, x), refs3(w, hcm.Ref), refs3(out, hcm.Ref), rows, h);
+}
+
 /// hc_pre: x [rows][4][dim] collapsed by the previous sublayer's pre mix into y [rows][dim].
 pub fn hcpre(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, pre: Ref, y: Ref, rows: u32, dim: u32) void {
     if (rows == 0) return;

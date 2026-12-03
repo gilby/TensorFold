@@ -32,6 +32,7 @@ pub fn begin(ptr: *anyopaque, slot: u32, ids: []const u32) anyerror!iface.Target
 /// Prompt rows [start, end) through the encoder (its chunks from the begun position); the cone waits for `finish`.
 pub fn piece(ptr: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
     const t = Target.self(ptr);
+    try t.drainBehind();
     const s = try begun(t, slot, ids);
     errdefer abandon(t, s, slot);
     // a piece's end is never kept: a kept entry holds a state with the decoder's cone run (keepAt, `finish`)
@@ -48,12 +49,17 @@ pub fn piece(ptr: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64,
 /// The rows the pieces left, the decoder's cone once over the prompt's end, then `prefill`'s choice and keep.
 pub fn finish(ptr: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw: u64) anyerror!u32 {
     const t = Target.self(ptr);
+    try t.drainBehind();
     const s = try begun(t, slot, ids);
     errdefer abandon(t, s, slot);
     const n: u32 = @intCast(ids.len);
     if (s.hit_on) {
         s.filling = false;
         return t.endPrompt(s, s.hit.items, smp, draw);
+    }
+    if (try t.tryShortPrefillBatch(s, smp, draw)) |tok| {
+        s.filling = false;
+        return tok;
     }
     for (t.keepPoints(s.hist.items, s.resumed)) |k| if (k > s.tail.end) try t.keepAt(s, k);
     const env = t.promptEnv();

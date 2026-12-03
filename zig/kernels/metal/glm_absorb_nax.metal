@@ -11,12 +11,10 @@ constant constexpr int HEADS = GLM_HEADS, NOPE = 256, LATENT = 512, PER_HEAD = 5
 constant constexpr int PAD = 64 + 8;
 
 // ql [rows, 64, 512] = q_nope (row r's head h at r*q_stride + h*256) times W_k[h]; grid (8 columns, rows/64, 64 heads).
-[[kernel]] void glm_absorb_nax(const device uint32_t* W [[buffer(0)]], const device bfloat* S [[buffer(1)]],
-                               const device bfloat* B [[buffer(2)]], const device bfloat* qp [[buffer(3)]],
-                               device bfloat* ql [[buffer(4)]], constant int2& a [[buffer(5)]],
-                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                               uint3 tg [[threadgroup_position_in_grid]]) {
-  threadgroup bfloat parts[3][32 * PAD]; // a step's 32 weight rows (k) by 64 outputs (n), three bf16 parts each
+template <int BITS>
+inline void glm_absorb_nax_body(const device uint32_t* W, const device bfloat* S, const device bfloat* B,
+                                const device bfloat* qp, device bfloat* ql, constant int2& a,
+                                uint sg, uint lane, uint3 tg, threadgroup bfloat (*parts)[32 * PAD]) {
   const int rows = a.x, q_stride = a.y;
   const int col = int(tg.x) * 64, row = int(tg.y) * 64, h = int(tg.z);
   const int t = int(sg) * 32 + int(lane);
@@ -35,19 +33,34 @@ constant constexpr int PAD = 64 + 8;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {
       const long wrow = long(h) * PER_HEAD + k0 + wk;
-      const device uchar* wb = (const device uchar*)W + wrow * (LATENT / 2) + (col + wn) / 2;
       const float s = float(S[wrow * (LATENT / 64) + (col + wn) / 64]);
       const float b = float(B[wrow * (LATENT / 64) + (col + wn) / 64]);
-      TF_UNROLL
-      for (short i = 0; i < 8; i++) {
-        const uchar q = wb[i];
+      if (BITS == 4) {
+        const device uchar* wb = (const device uchar*)W + wrow * (LATENT / 2) + (col + wn) / 2;
         TF_UNROLL
-        for (short hi = 0; hi < 2; hi++) {
-          const float v = s * float(hi == 0 ? (q & 0x0f) : (q >> 4)) + b;
+        for (short i = 0; i < 8; i++) {
+          const uchar q = wb[i];
+          TF_UNROLL
+          for (short hi = 0; hi < 2; hi++) {
+            const float v = s * float(hi == 0 ? (q & 0x0f) : (q >> 4)) + b;
+            const bfloat p1 = bfloat(v);
+            const float r1 = v - float(p1);
+            const bfloat p2 = bfloat(r1);
+            const int at = wk * PAD + wn + 2 * i + hi;
+            parts[0][at] = p1;
+            parts[1][at] = p2;
+            parts[2][at] = bfloat(r1 - float(p2));
+          }
+        }
+      } else {
+        const device uchar* wb = (const device uchar*)W + wrow * LATENT + col + wn;
+        TF_UNROLL
+        for (short i = 0; i < 16; i++) {
+          const float v = s * float(wb[i]) + b;
           const bfloat p1 = bfloat(v);
           const float r1 = v - float(p1);
           const bfloat p2 = bfloat(r1);
-          const int at = wk * PAD + wn + 2 * i + hi;
+          const int at = wk * PAD + wn + i;
           parts[0][at] = p1;
           parts[1][at] = p2;
           parts[2][at] = bfloat(r1 - float(p2));
@@ -91,4 +104,22 @@ constant constexpr int PAD = 64 + 8;
       }
     }
   }
+}
+
+[[kernel]] void glm_absorb_nax(const device uint32_t* W [[buffer(0)]], const device bfloat* S [[buffer(1)]],
+                               const device bfloat* B [[buffer(2)]], const device bfloat* qp [[buffer(3)]],
+                               device bfloat* ql [[buffer(4)]], constant int2& a [[buffer(5)]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                               uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat parts[3][32 * PAD];
+  glm_absorb_nax_body<4>(W, S, B, qp, ql, a, sg, lane, tg, parts);
+}
+
+[[kernel]] void glm_absorb_nax_q8(const device uint32_t* W [[buffer(0)]], const device bfloat* S [[buffer(1)]],
+                                  const device bfloat* B [[buffer(2)]], const device bfloat* qp [[buffer(3)]],
+                                  device bfloat* ql [[buffer(4)]], constant int2& a [[buffer(5)]],
+                                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                  uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup bfloat parts[3][32 * PAD];
+  glm_absorb_nax_body<8>(W, S, B, qp, ql, a, sg, lane, tg, parts);
 }

@@ -19,6 +19,9 @@ const dflash = @import("metal_dflash_rounds.zig");
 /// One stream's window and a shared forward's rows, ms on one M5 Ultra (a pair times its own at load: timing.zig).
 pub const one_mac_window_costs = costTable(13.0, 4.1);
 pub const one_mac_shared_costs = costTable(8.4 + 4.1, 4.1);
+/// Hardware-measured SIOQ v5 M5 Ultra window cost curve (`22.5 ms` 1-row + `3.3 ms/row` marginal on M=16 NAX MoE).
+pub const sioq_window_costs = costTable(22.5, 3.3);
+pub const sioq_shared_costs = costTable(19.2 + 3.3, 3.3);
 /// The acceptance estimates' rate, below the core's 0.15: a stream takes about twice the misses in a row to go plain.
 pub const depth_rate = 0.08;
 
@@ -74,7 +77,7 @@ pub const Backend = struct {
             .speculate_early = false,
             .plain_guard = true, // a shared round's draft row costs about what a plain row does: draft where it wins
             .drafts = 4,
-            .window_costs = if (b.costs) |*c| &c.window else if (b.sl.e.ep == null) &one_mac_window_costs else &.{},
+            .window_costs = if (b.costs) |*c| &c.window else if (b.sl.e.ep == null) (if (b.sl.e.w.has_sioq) &sioq_window_costs else &one_mac_window_costs) else &.{},
             .mtp_step_ms = if (b.costs) |c| c.head_ms else 1.3,
             .depth_rate = depth_rate,
             .streams_exact = true,

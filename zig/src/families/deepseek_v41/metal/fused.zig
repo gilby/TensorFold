@@ -5,11 +5,12 @@ const sources = @import("kernel_sources");
 
 pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 
-/// The hc mix's sums: 24 matvecs and the squares, eight simdgroup partials each a row.
+/// The hc mix's sums: 24 matvecs and the squares, eight simdgroup partials each a row (or 32 for SIOQ high-occupancy).
 pub const mix_sums = 25;
 pub const mix_parts = 8;
+pub const mix_parts32 = 32;
 
-const names = [_][:0]const u8{ "tf_dsv41_f_hcmix_part", "tf_dsv41_f_hcmix_fin", "tf_dsv41_f_kv", "tf_dsv41_f_swiglu", "tf_dsv41_f_joinpost", "tf_dsv41_f_actq", "tf_dsv41_f_kv_segs" };
+const names = [_][:0]const u8{ "tf_dsv41_f_hcmix_part", "tf_dsv41_f_hcmix_fin", "tf_dsv41_f_hcmix_part32", "tf_dsv41_f_hcmix_fin32", "tf_dsv41_f_kv", "tf_dsv41_f_swiglu", "tf_dsv41_f_joinpost", "tf_dsv41_f_actq", "tf_dsv41_f_kv_segs" };
 
 /// The norm kernels' widths: values a thread holds; a row of `dim` takes the first NV with 256 NV >= dim.
 const nvs = [_]u32{ 1, 2, 5, 8, 20, 32 };
@@ -22,6 +23,8 @@ fn nvOf(dim: u32) !usize {
 pub const Pipelines = struct {
     hc_part: mtl.Pipeline,
     hc_fin: mtl.Pipeline,
+    hc_part32: mtl.Pipeline,
+    hc_fin32: mtl.Pipeline,
     kv: mtl.Pipeline,
     swiglu: mtl.Pipeline,
     joinpost: mtl.Pipeline,
@@ -69,9 +72,9 @@ fn bind(e: mtl.ComputeEncoder, refs: []const Ref) void {
 
 pub const Hc = struct { dim: u32, iters: u32, eps: f32, hc_eps: f32, alpha: f32 };
 
-/// Bytes of the partial sums a launch of `rows` needs.
+/// Bytes of the partial sums a launch of `rows` needs (sized for 32-split high-occupancy path too).
 pub fn mixScratch(rows: usize) usize {
-    return rows * mix_sums * mix_parts * 4;
+    return rows * mix_sums * mix_parts32 * 4;
 }
 
 pub const Mix = struct { x: Ref, w: [3]Ref, out: [3]Ref, part: Ref, h: Hc };
@@ -120,6 +123,22 @@ pub fn mixSums(p: *const Pipelines, e: mtl.ComputeEncoder, m: Mix, rows: u32) vo
 /// The hc mixes from `mixNorm`'s sums: pre, post and comb.
 pub fn mixFinish(p: *const Pipelines, e: mtl.ComputeEncoder, m: Mix, rows: u32) void {
     mixFin(p, e, m, rows);
+}
+
+/// High-occupancy 32-split float4/bfloat4 hc mixes' sums (requires `dim % 4 == 0`).
+pub fn mixSums32(p: *const Pipelines, e: mtl.ComputeEncoder, m: Mix, rows: u32) void {
+    e.setPipeline(p.hc_part32);
+    bind(e, &.{ m.x, m.w[0], m.part });
+    e.setValue(mixArgs(m, rows), 3);
+    e.dispatchGroups(mtl.Size.of(mix_sums, mix_parts32, rows), mtl.Size.of(32, 1, 1));
+}
+
+/// Finish for `mixSums32`.
+pub fn mixFinish32(p: *const Pipelines, e: mtl.ComputeEncoder, m: Mix, rows: u32) void {
+    e.setPipeline(p.hc_fin32);
+    bind(e, &.{ m.part, m.w[1], m.w[2], m.out[0], m.out[1], m.out[2] });
+    e.setValue(mixArgs(m, rows), 6);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(32, 1, 1));
 }
 
 const NormArgs = extern struct { dim: u32, rows: u32, eps: f32 };

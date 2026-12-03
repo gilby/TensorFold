@@ -38,6 +38,7 @@ pub const Ctx = struct {
     draws: ?*const Draws = null, // the rows' draw rules in row order (null: every row draws greedily)
     moe_branch: bool = false, // the pending branch is the last MoE block's ye and wts: the next expand combines them
     q_normed: bool = false, // mlaKeys normed the rows' queries into qr (with the cache writes): mlaAttend's projection next
+    need_logits: bool = false, // true when caller inspects full bf16 logits (e.g. standalone margins / rank_log)
 };
 
 pub const Inject = struct { rows: Ref, spans: []const Span }; // tower rows: [at,at+n) -> [row,row+n)
@@ -375,7 +376,7 @@ pub fn mlaNorms(k: *const Kernels, c: *const cfg.Config, e: mtl.ComputeEncoder, 
 pub fn absorb(x: *const Ctx, e: mtl.ComputeEncoder, w: *const wts.Mla, qp: Ref, ql: Ref, rows: u32) void {
     const c = x.c;
     if (w.absorbed) |pair| return wide.perHead(&x.k.wide.?, e, pair[0], c.mla_heads, .{ .in = qp, .ldx = c.qrProj(), .out = ql, .ldo = c.mla_heads * c.kv_lora, .rows = rows }, c.nope, c.kv_lora);
-    e.setPipeline(x.k.absorb);
+    e.setPipeline(if (w.kv_b.bits == 8) x.k.absorb_q8 else x.k.absorb);
     bind(e, 0, .{ w.kv_b.w, w.kv_b.s, w.kv_b.b, qp, ql });
     e.setValue(c.qrProj(), 5);
     e.setValue(c.mla_heads, 6);
@@ -386,6 +387,7 @@ pub fn absorb(x: *const Ctx, e: mtl.ComputeEncoder, w: *const wts.Mla, qp: Ref, 
 pub fn unabsorb(x: *const Ctx, e: mtl.ComputeEncoder, w: *const wts.Mla, att: Ref, vals: Ref, rows: u32) void {
     const c = x.c;
     if (w.absorbed) |pair| return wide.perHead(&x.k.wide.?, e, pair[1], c.mla_heads, .{ .in = att, .ldx = c.mla_heads * c.kv_lora, .out = vals, .ldo = c.mla_heads * c.v_dim, .rows = rows }, c.kv_lora, c.v_dim);
+    if (w.kv_b.bits == 8) return wide.unabsorb(&x.k.wide.?, e, w.kv_b, c.mla_heads, c.nope, c.v_dim, c.kv_lora, att, vals, rows);
     e.setPipeline(x.k.unabsorb);
     bind(e, 0, .{ w.kv_b.w, w.kv_b.s, w.kv_b.b, att, vals });
     e.setValue(c.mla_heads, 5);
@@ -553,6 +555,31 @@ pub fn headOver(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, logits: Ref, pick
     headWith(x, e, x.w.head, in, logits, picks, rows, vocab, greedy);
 }
 
+fn tryCertHead(
+    x: *const Ctx,
+    e: mtl.ComputeEncoder,
+    q: wts.Affine,
+    in: Ref,
+    logits: Ref,
+    picks: Ref,
+    rows: u32,
+    n: u32,
+    payload: *const @import("draw_rule.zig").Payload,
+) bool {
+    if (x.c.tp != 1 or x.dump != null or x.need_logits) return false;
+    if (!on(x, "head_qmv") or !on(x, "head_argmax")) return false;
+    if (rows == 0 or rows > 16) return false;
+    const fph = &(x.w.fp4_head orelse return false);
+    const wp = &(x.k.wide orelse return false);
+    const nx = &(wp.sioq orelse return false);
+    if (q.more != 0 or q.bits != 8 or q.group != 64) return false;
+    if (q.w.buf.id != x.w.head.w.buf.id or q.w.off != x.w.head.w.off) return false;
+    for (0..payload.header.n) |r| {
+        if (!payload.rules[r].isGreedy()) return false;
+    }
+    return wide.sioq.dispatch.certHead(nx, e, fph, q, in, logits, picks, rows, n, x.k.argmax);
+}
+
 /// headOver through the LM head `hw` (the MTP drafts' own when one is loaded).
 pub fn headWith(x: *const Ctx, e: mtl.ComputeEncoder, hw: wts.Affine, in: Ref, logits: Ref, picks: Ref, rows: u32, vocab: u32, greedy: bool) void {
     if (x.skip & Class.head != 0) return;
@@ -561,9 +588,10 @@ pub fn headWith(x: *const Ctx, e: mtl.ComputeEncoder, hw: wts.Affine, in: Ref, l
     if (n > 0) {
         var q = hw;
         q.n = n;
+        const payload = @import("draw_rule.zig").Payload.init(if (greedy) null else x.draws, rows, vocab);
+        if (tryCertHead(x, e, q, in, logits, picks, rows, n, &payload)) return;
         if (on(x, "head_qmv")) qmv(x, e, if (x.c.tp > 1) x.k.qmv_head_tp else x.k.qmv_head, in, q, logits, rows);
         if (!on(x, "head_argmax")) return;
-        const payload = @import("draw_rule.zig").Payload.init(if (greedy) null else x.draws, rows, vocab);
         // draw_dispatch splits the rows into runs of one mode: sampled tf_sample_full, else argmax.
         @import("draw_dispatch.zig").encode(e, x.k.sample, x.k.argmax, logits.buf, logits.off, picks.buf, picks.off, &payload, n);
     }

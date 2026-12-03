@@ -174,6 +174,7 @@ pub fn build(b: *std.Build) void {
         @import("zig/build/flashnext_budget.zig").compileHost(b, budget_mods.metal, budget_mods.engine, budget_mods.lanes);
         @import("zig/build/residency_host.zig").compileHost(b, budget_mods.metal, budget_mods.engine, budget_mods.lanes);
         @import("zig/build/dsv41_metal.zig").steps(b, budget_mods.metal, budget_mods.sources, test_step);
+        @import("zig/build/sioq_format.zig").metalTests(b, budget_mods.metal, budget_mods.engine, budget_mods.sources);
         @import("zig/build/slide_host.zig").metal(b, budget_mods);
         @import("zig/build/moss_image_teacher_host.zig").compileMetal(b, budget_mods.metal, budget_mods.engine);
     }
@@ -329,6 +330,7 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/cpu_contract.zig").steps(b, test_step);
     @import("zig/build/bf16_round.zig").wire(b, test_step);
     @import("zig/build/tfq3_format.zig").wire(b, test_step);
+    @import("zig/build/sioq_format.zig").wire(b, test_step);
     @import("zig/build/chunked_write.zig").wire(b, test_step);
     @import("zig/build/qwen35_layers.zig").wire(b, test_step);
     @import("zig/build/dev_tools.zig").wire(b, target);

@@ -53,7 +53,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: *Engine, dir: []const u8, bit
     const target = try gpa.create(Target);
     errdefer gpa.destroy(target);
     target.* = .{ .device = e.device, .queue = e.queue, .k = e.k, .w = e.w, .c = e.c };
-    const m = model_mod.Model.load(gpa, io, target, dir, if (bits == 4) .q4 else .bf16) catch |err| {
+    const use_q4 = (bits == 4) or (bits == 0 and e.w.has_sioq and e.device.tensorUnits() and std.c.getenv("GLM_DFLASH_BF16") == null);
+    const m = model_mod.Model.load(gpa, io, target, dir, if (use_q4) .q4 else .bf16) catch |err| {
         std.log.err("glm drafter: the --drafter checkpoint failed to load ({s})", .{@errorName(err)});
         return err;
     };

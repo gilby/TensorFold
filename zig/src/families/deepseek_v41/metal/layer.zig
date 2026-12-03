@@ -12,7 +12,16 @@ pub const Ref = ctx_.Ref;
 const cl = @import("calls.zig");
 
 /// A layer's streams: x [rows][4][hidden] bf16 and the pre mix [rows][4] fp32 from the layer before, in and out.
-pub const Io = struct { x: Ref, pre: Ref, x_out: Ref, pre_out: Ref };
+pub const Io = struct {
+    x: Ref,
+    pre: Ref,
+    x_out: Ref,
+    pre_out: Ref,
+    /// When true, `s.hn` was pre-computed by the previous layer's fused `combpostPrenormNoH` (R28.1).
+    pre_done: bool = false,
+    /// When non-null, fuse `combpostNoTmp` with the next layer's (or head's) `prenormNoH` (R28.1).
+    next_norm: ?moe.NextNorm = null,
+};
 
 /// The mHC mixer's constants of the config.
 pub fn hc(x: *const Ctx) cl.Hc {
@@ -38,19 +47,39 @@ pub fn mixNorm(x: *const Ctx, e: mtl.ComputeEncoder, streams: Ref, w_hc: [3]Ref,
     }
     // the sums beside hc_pre, the norm and act_quant in one group a row (no wave between them)
     const o = pipelines.fold;
-    f.mixSums(&x.p.fused, e, m, x.rows);
-    try o.prenorm(&x.p.fold, e, cr(o.Ref, streams), cr(o.Ref, pre), cr(o.Ref, w_norm), cr(o.Ref, out[0]), cr(o.Ref, out[1]), cr(o.Ref, out[2]), x.rows, x.c.hidden, x.c.eps);
+    if (x.p.sioq != null and (h.dim & 3) == 0) {
+        f.mixSums32(&x.p.fused, e, m, x.rows);
+    } else {
+        f.mixSums(&x.p.fused, e, m, x.rows);
+    }
+    if (x.p.sioq != null) {
+        if (x.prefill_batch) {
+            try o.prenormNoHReg(&x.p.fold, e, cr(o.Ref, streams), cr(o.Ref, pre), cr(o.Ref, w_norm), cr(o.Ref, out[0]), cr(o.Ref, out[1]), cr(o.Ref, out[2]), x.rows, x.c.hidden, x.c.eps);
+        } else {
+            try o.prenormNoH(&x.p.fold, e, cr(o.Ref, streams), cr(o.Ref, pre), cr(o.Ref, w_norm), cr(o.Ref, out[0]), cr(o.Ref, out[1]), cr(o.Ref, out[2]), x.rows, x.c.hidden, x.c.eps);
+        }
+    } else {
+        try o.prenorm(&x.p.fold, e, cr(o.Ref, streams), cr(o.Ref, pre), cr(o.Ref, w_norm), cr(o.Ref, out[0]), cr(o.Ref, out[1]), cr(o.Ref, out[2]), x.rows, x.c.hidden, x.c.eps);
+    }
     return m;
 }
 
 /// Rows the one-launch prenorm takes: those fused.zig splits in two (wider than 2048), up to its group's row.
-fn wide(dim: u32) bool {
+pub fn isWide(dim: u32) bool {
     return dim > 2048 and dim <= pipelines.fold.max_dim and dim % 32 == 0;
+}
+
+fn wide(dim: u32) bool {
+    return isWide(dim);
 }
 
 /// The mixes `mixNorm` left (its sums are read here, so no other mix may run before this).
 pub fn mixFin(x: *const Ctx, e: mtl.ComputeEncoder, m: pipelines.fused.Mix) void {
-    pipelines.fused.mixFinish(&x.p.fused, e, m, x.rows);
+    if (x.p.sioq != null and wide(x.c.hidden) and (m.h.dim & 3) == 0) {
+        pipelines.fused.mixFinish32(&x.p.fused, e, m, x.rows);
+    } else {
+        pipelines.fused.mixFinish(&x.p.fused, e, m, x.rows);
+    }
 }
 
 /// hc pre, attention, hc post, hc pre, MoE, hc post (Engram is added before, by forward.zig); a barrier after each.
@@ -59,16 +88,35 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io:
     const s = x.s;
     const R = x.rows;
     if (R == 0 or R > pipelines.max_rows) return error.BadRows;
-    var buf: [pipelines.max_rows]Ctx = undefined;
+    var buf: [ctx_.max_segs]Ctx = undefined;
     for (x.parts(&buf)) |px| {
         if (px.p0 + px.rows > px.slot.limit or px.p0 + px.rows > px.tables.positions) return error.PastLimit;
     }
-    const ma = try mixNorm(x, e, io.x, w.hc_attn, s.mix_a, io.pre, w.attn_norm, .{ s.h, s.hn, s.hq });
+    if (io.pre_done and wide(c.hidden)) {
+        const f_p = pipelines.fused;
+        const cr = ctx_.cv;
+        const h = hc(x);
+        const ma: f_p.Mix = .{
+            .x = cr(f_p.Ref, io.x),
+            .w = .{ cr(f_p.Ref, w.hc_attn[0]), cr(f_p.Ref, w.hc_attn[1]), cr(f_p.Ref, w.hc_attn[2]) },
+            .out = .{ cr(f_p.Ref, s.mix_a[0]), cr(f_p.Ref, s.mix_a[1]), cr(f_p.Ref, s.mix_a[2]) },
+            .part = cr(f_p.Ref, s.hcp),
+            .h = .{ .dim = h.dim, .iters = h.iters, .eps = h.eps, .hc_eps = h.hc_eps, .alpha = h.alpha },
+        };
+        if (x.p.sioq != null and (h.dim & 3) == 0) {
+            f_p.mixSums32(&x.p.fused, e, ma, R);
+        } else {
+            f_p.mixSums(&x.p.fused, e, ma, R);
+        }
+        try attn.encodeWithMix(x, e, w, ma);
+    } else {
+        const ma = try mixNorm(x, e, io.x, w.hc_attn, s.mix_a, io.pre, w.attn_norm, .{ s.h, s.hn, s.hq });
+        e.barrier();
+        mixFin(x, e, ma);
+        try attn.encode(x, e, w);
+    }
     e.barrier();
-    mixFin(x, e, ma);
-    try attn.encode(x, e, w);
-    e.barrier();
-    try ffn(x, e, w, io, .{ .experts = c.experts, .topk = c.topk, .route = x.p.route, .plan = x.p.gate_plan });
+    try ffn(x, e, w, io, .{ .experts = c.experts, .topk = c.topk, .route = x.p.route, .plan = x.p.gate_plan, .plan_256 = x.p.gate_plan_256 });
 }
 
 /// After the attention's barrier: hc post, hc pre, the MoE (of shape `sh`) and its hc post, then a barrier.
@@ -76,7 +124,7 @@ pub fn ffn(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io
     const s = x.s;
     const R = x.rows;
     const H = x.c.hidden;
-    const j: moe.Join = .{ .res = s.x1, .post = s.mix_f[1], .comb = s.mix_f[2], .out = io.x_out };
+    const j: moe.Join = .{ .res = s.x1, .post = s.mix_f[1], .comb = s.mix_f[2], .out = io.x_out, .next_norm = if (wide(H)) io.next_norm else null };
     if (!wide(H)) {
         cl.hcpost(x.p, e, s.aout, io.x, s.mix_a[1], s.mix_a[2], s.x1, R, H);
         e.barrier();
@@ -91,7 +139,15 @@ pub fn ffn(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io
     const o = pipelines.fold;
     const cr = ctx_.cv;
     const post: o.Post = .{ .branch = cr(o.Ref, s.aout), .post = cr(o.Ref, s.mix_a[1]), .comb = cr(o.Ref, s.mix_a[2]), .x1 = cr(o.Ref, s.x1) };
-    try o.prenormPost(&x.p.fold, e, cr(o.Ref, io.x), cr(o.Ref, s.mix_a[0]), cr(o.Ref, w.ffn_norm), cr(o.Ref, s.h2), cr(o.Ref, s.hn2), cr(o.Ref, s.hq2), post, R, H, x.c.eps);
+    if (x.p.sioq != null) {
+        if (x.prefill_batch) {
+            try o.prenormPostNoHReg(&x.p.fold, e, cr(o.Ref, io.x), cr(o.Ref, s.mix_a[0]), cr(o.Ref, w.ffn_norm), cr(o.Ref, s.h2), cr(o.Ref, s.hn2), cr(o.Ref, s.hq2), post, R, H, x.c.eps);
+        } else {
+            try o.prenormPostNoH(&x.p.fold, e, cr(o.Ref, io.x), cr(o.Ref, s.mix_a[0]), cr(o.Ref, w.ffn_norm), cr(o.Ref, s.h2), cr(o.Ref, s.hn2), cr(o.Ref, s.hq2), post, R, H, x.c.eps);
+        }
+    } else {
+        try o.prenormPost(&x.p.fold, e, cr(o.Ref, io.x), cr(o.Ref, s.mix_a[0]), cr(o.Ref, w.ffn_norm), cr(o.Ref, s.h2), cr(o.Ref, s.hn2), cr(o.Ref, s.hq2), post, R, H, x.c.eps);
+    }
     e.barrier();
     const h = hc(x);
     const m: f.Mix = .{
@@ -101,7 +157,11 @@ pub fn ffn(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io
         .part = cr(f.Ref, s.hcp),
         .h = .{ .dim = h.dim, .iters = h.iters, .eps = h.eps, .hc_eps = h.hc_eps, .alpha = h.alpha },
     };
-    f.mixSums(&x.p.fused, e, m, R);
+    if (x.p.sioq != null and (h.dim & 3) == 0) {
+        f.mixSums32(&x.p.fused, e, m, R);
+    } else {
+        f.mixSums(&x.p.fused, e, m, R);
+    }
     try moe.encodeWith(x, e, w, sh, j, m);
     e.barrier();
 }

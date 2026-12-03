@@ -26,6 +26,8 @@ pub const Weights = struct {
     conf: ?[]f32,
     /// the drafter's FP8 copy of the vocabulary head (the target's stays bf16), null when the shape has no 32x32 blocks
     head: ?dspark_head.Head,
+    /// R43.1: optional dedicated 355 MiB FP4H draft-only head (`TF_DSV41_DSPARK_FP4H=1`), keeping 703 MiB I8Head on target
+    fp4_head: ?dspark_head.Fp4Head = null,
 
     pub fn deinit(w: *Weights) void {
         for (w.stages) |*s| s.deinit();
@@ -35,6 +37,7 @@ pub const Weights = struct {
         w.a.free(w.markov_head);
         if (w.conf) |v| w.a.free(v);
         if (w.head) |*h| h.deinit();
+        if (w.fp4_head) |*fh| fh.deinit();
     }
 
     /// The host half of the heads as the family's chain takes them.
@@ -94,6 +97,18 @@ fn readConf(a: std.mem.Allocator, io: std.Io, pack: *const Pack, name: []const u
 
 /// Every DSpark block and head of `pack`; the stages are the release's mtp.i in order.
 pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !Weights {
+    return loadWithSioq(a, io, device, pack, c, null);
+}
+
+/// As `load`, additionally attaching lossless L0 SIOQ v5 DSpark MTP layer views from `sioq_pack` when present.
+pub fn loadWithSioq(
+    a: std.mem.Allocator,
+    io: std.Io,
+    device: mtl.Device,
+    pack: *const Pack,
+    c: *const Config,
+    sioq_pack: ?*const weights.sioq_weights.Pack,
+) !Weights {
     if (c.mtp_layers == 0 or c.dspark_targets.len == 0) return error.NoDspark;
     var w: Weights = undefined;
     w.a = a;
@@ -102,7 +117,7 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     var made: usize = 0;
     errdefer for (w.stages[0..made]) |*s| s.deinit();
     for (w.stages, 0..) |*s, i| {
-        s.* = try weights.load(a, io, device, pack, c, c.layers + @as(u32, @intCast(i)));
+        s.* = try weights.loadFromWithSioq(a, io, device, pack, c, c.layers + @as(u32, @intCast(i)), null, sioq_pack);
         made = i + 1;
     }
     var l: weights.Loader = .{ .a = a, .pack = pack };
@@ -129,7 +144,17 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     errdefer a.free(w.markov_head);
     w.conf = try readConf(a, io, pack, try std.fmt.bufPrint(&nb, "{s}.{s}", .{ bl, host.names.dspark_confidence }), c.hidden + c.dspark_markov_rank);
     errdefer if (w.conf) |v| a.free(v);
-    w.head = try dspark_head.load(a, io, device, pack, c);
+    // On SIOQ (`c.format == .sioq5`), DSpark shares `top.fp4_w / top.fp4_s` (I8Head) by default,
+    // or loads a dedicated 355 MiB SLC-resident FP4H draft-only head when `TF_DSV41_DSPARK_FP4H=1` (R43.1).
+    const share_i8h = c.format == .sioq5 or c.format == .tfq5 or c.format == .fitq;
+    w.head = if (share_i8h) null else try dspark_head.load(a, io, device, pack, c);
+    errdefer if (w.head) |*h| h.deinit();
+    const want_fp4h = share_i8h and (if (std.c.getenv("TF_DSV41_DSPARK_FP4H")) |v| v[0] == '1' else false);
+    w.fp4_head = if (want_fp4h)
+        (dspark_head.loadFp4FromSioq(sioq_pack, c) orelse try dspark_head.loadFp4(a, io, device, pack, c))
+    else
+        null;
+    if (w.fp4_head) |fh| std.log.info("dsv41 metal: R43.1 DSpark 355 MiB FP4H draft-only head enabled ({s})", .{if (fh.owned) "quantized" else "zero-copy SIOQ v0.6.2"});
     return w;
 }
 

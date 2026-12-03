@@ -236,6 +236,18 @@ pub const Engine = struct {
         }
         if (!wts.native(e.w, &e.c)) try e.k.widen(gpa, e.device); // a width, split stack or layout past the 4/64 kernels
         if (e.w.has_tfq3) try e.k.enableTfq3(gpa, e.device);
+        if (e.w.has_sioq) {
+            try e.k.enableSioq(gpa, e.device);
+            if (e.device.tensorUnits() and e.c.tp == 1 and platform.c.getenv("GLM_NO_CERT_HEAD") == null) {
+                e.w.fp4_head = try @import("sioq.zig").Fp4Head.maybeMakeFromWeights(
+                    gpa,
+                    e.device,
+                    e.w,
+                    e.w.bytes + e.arena.bytes + tower,
+                    limit,
+                );
+            }
+        }
         try @import("draft_head_q4.zig").maybeMakeFromEnv(gpa, e.device, e.w, &e.c, external_drafter, e.w.bytes + e.arena.bytes + tower, limit);
         try e.prepare();
         if (link) |s| {
@@ -325,7 +337,7 @@ pub const Engine = struct {
     }
 
     pub fn ctx(e: *Engine) fwd.Ctx {
-        return .{ .k = e.k, .c = &e.c, .w = e.w, .s = &e.s, .sc = &e.sc, .ep = e.ep, .fused_route = e.fused_route, .taps = if (e.dflash) |d| d.taps else null, .draft_vocab = e.draft_vocab };
+        return .{ .k = e.k, .c = &e.c, .w = e.w, .s = &e.s, .sc = &e.sc, .ep = e.ep, .fused_route = e.fused_route, .taps = if (e.dflash) |d| d.taps else null, .draft_vocab = e.draft_vocab, .need_logits = (e.margins != null or e.rank_log) };
     }
 
     /// A command buffer ordered after the last one this engine committed.

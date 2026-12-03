@@ -33,11 +33,16 @@ pub const Bufs = struct {
     taps: Ref = undefined,
 
     pub fn init(device: mtl.Device, c: *const Config, rows: u32, head: u32, taps: u32) !Bufs {
+        return initSlab(device, c, rows, rows, head, taps);
+    }
+
+    pub fn initSlab(device: mtl.Device, c: *const Config, rows: u32, slab_in: u32, head: u32, taps: u32) !Bufs {
         var b: Bufs = .{};
-        const size = b.layout(c, rows, head, taps);
+        const slab = @min(rows, slab_in);
+        const size = b.layout(c, rows, slab, head, taps);
         b.buf = try device.buffer(size, mtl.ResourceOptions.shared);
         @memset(b.buf.contents()[0..size], 0);
-        _ = b.layout(c, rows, head, taps);
+        _ = b.layout(c, rows, slab, head, taps);
         // text only: every row's Engram gate is open
         for (b.sets) |st| @memset(b.bytes(st.mask, rows), 1);
         b.use(0);
@@ -55,7 +60,7 @@ pub const Bufs = struct {
         b.buf.deinit();
     }
 
-    fn layout(b: *Bufs, c: *const Config, rows: u32, head: u32, taps: u32) usize {
+    fn layout(b: *Bufs, c: *const Config, rows: u32, slab: u32, head: u32, taps: u32) usize {
         var off: usize = 0;
         const L = struct {
             fn take(bb: *Bufs, o: *usize, len: usize) Ref {
@@ -65,8 +70,9 @@ pub const Bufs = struct {
             }
         };
         const R: usize = rows;
+        const S: usize = slab;
         const H: usize = c.hidden;
-        const call = forward.engramCall(c, rows);
+        const call = forward.engramCall(c, slab);
         const K: usize = @as(usize, call.cols) * eng.head;
         for (&b.sets) |*st| {
             st.ids = L.take(b, &off, R * 4);
@@ -75,9 +81,9 @@ pub const Bufs = struct {
         }
         for (&b.streams) |*s| s.* = L.take(b, &off, R * 4 * H * 2);
         for (&b.pres) |*s| s.* = L.take(b, &off, R * 4 * 4);
-        b.emb = L.take(b, &off, R * K * 2);
-        b.ekv = L.take(b, &off, R * @as(usize, call.n) * 2);
-        b.gate = L.take(b, &off, R * 4 * 4);
+        b.emb = L.take(b, &off, S * K * 2);
+        b.ekv = L.take(b, &off, S * @as(usize, call.n) * 2);
+        b.gate = L.take(b, &off, S * 4 * 4);
         b.hf = L.take(b, &off, @as(usize, head) * H * 2);
         b.hfn = L.take(b, &off, @as(usize, head) * H * 2);
         b.logits = L.take(b, &off, @as(usize, head) * c.vocab * 4);

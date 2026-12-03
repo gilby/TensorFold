@@ -273,6 +273,15 @@ fn head(ptr: *anyopaque, epoch: u64, x: op.View) !op.Head {
     const y = try b.frame.alloc(x.rows, hw.n, .bf16);
     const input = try b.frame.ref(x);
     const output = try b.frame.ref(y);
+    if (b.target.w.fp4_head) |*fph| {
+        if (b.target.k.wide) |*wp| if (wp.sioq) |*nx| {
+            if (hw.w.buf.id == b.target.w.head.w.buf.id and hw.w.off == b.target.w.head.w.off and hw.n == fph.n and hw.k == fph.k) {
+                wide.sioq.dispatch.fp4HeadBf16(nx, e, fph, .{ .buf = input.buf, .off = input.off }, .{ .buf = output.buf, .off = output.off }, x.rows, x.stride, hw.n);
+                e.barrier();
+                return .{ .logits = y, .token_ids = null };
+            }
+        };
+    }
     if (blockHead(b, x)) |pipes| {
         const q = hw;
         const sums = try b.frame.ref(try b.frame.alloc(x.rows, q.k / 64, .f32));

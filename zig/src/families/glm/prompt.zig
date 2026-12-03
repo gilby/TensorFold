@@ -284,7 +284,27 @@ fn moe(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const wts
         return;
     }
     const path = wide.routed(w.gate, w.up, w.down);
-    if (w.tfq3) |*tl| {
+    if (w.sioq) |*nl| {
+        if (nl.down_is_affine) {
+            if (s & Class.routed == 0) {
+                if (fwd.on(x, "e_gateup")) wide.sioq.dispatch.moeSortedGateUpToBf16(&p.mm.wide.?.sioq.?, e, nl, x_in, p.offsets, p.order, p.act, M, c.topk, E, c.swiglu_limit);
+                if (fwd.on(x, "e_down")) {
+                    if (wide.mm(&p.mm.wide.?, w.down)) |mm| {
+                        affine_mm.rowSums(e, mm, 64, p.act, p.sums, n, w.down.k);
+                        affine_mm.gatherTo(e, mm, p.act, p.sums, w.down, p.offsets, p.yp, p.order, n, E);
+                    } else if (wide.gather.supported(w.down)) {
+                        wide.gather.encode(e, p.mm.wide.?.gather[1], w.down, null, .{ .x = p.act, .offsets = p.offsets, .order = p.order, .out = p.yp }, n, E, 1, D, 0);
+                    } else {
+                        wide.bySorted(&p.mm.wide.?, e, .{ .w = w.down, .experts = E, .repeat = 1 }, p.act, p.offsets, p.order, p.yp, D, n);
+                    }
+                }
+            }
+        } else {
+            const fuse_comb = (s & (Class.shared | Class.routed | Class.combine) == 0) and fwd.on(x, "combine");
+            if (fuse_comb and wide.sioq.dispatch.moeSortedCombine(&p.mm.wide.?.sioq.?, e, nl, x_in, p.offsets, p.order, p.wts, p.ys, out, M, c.topk, E, c.swiglu_limit)) return;
+            if (s & Class.routed == 0) wide.sioq.dispatch.moeSorted(&p.mm.wide.?.sioq.?, e, nl, x_in, p.offsets, p.order, p.yp, M, c.topk, E, c.swiglu_limit);
+        }
+    } else if (w.tfq3) |*tl| {
         if (s & Class.routed == 0) wide.tfq3.dispatch.moeSorted(&p.mm.wide.?.tfq3.?, e, tl, x_in, p.pick, p.offsets, p.order, p.act, p.yp, M, c.topk, E, c.swiglu_limit);
     } else if (s & Class.routed == 0 and path == .rows) { // each expert's sorted pairs at its width
         wide.bySorted(&p.mm.wide.?, e, .{ .w = w.gate, .up = w.up, .experts = E, .repeat = c.topk, .lim = c.swiglu_limit }, x_in, p.offsets, p.order, p.act, c.moe_inter, n);
@@ -408,12 +428,13 @@ fn unabsorb(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *cons
         p.sums,
     );
     var q = w.kv_b;
-    q.w = q.w.at(@as(usize, c.nope) * K / 2);
+    q.w = q.w.at(@as(usize, c.nope) * K * q.bits / 8);
     q.s = q.s.at(@as(usize, c.nope) * (K / 64) * 2);
     q.b = q.b.at(@as(usize, c.nope) * (K / 64) * 2);
     q.n = c.v_dim;
-    affine_mm.rowSums(e, p.mm.mm_bf16, 64, p.att, p.sums, M * H, K);
-    affine_mm.denseBatchBm(e, p.mm.mm_bf16, p.att, p.sums, q, p.vals, M, H, .{ .x_row = @intCast(H * K), .y_row = @intCast(H * c.v_dim), .sums_row = @intCast(H), .x_batch = @intCast(K), .y_batch = @intCast(c.v_dim), .sums_batch = 1, .w_batch = @intCast(per) }, if (p.mm.m3_fast) 32 else 64);
+    const pipes = if (q.bits == 8) p.mm.wide.?.mm8 else p.mm.mm_bf16;
+    affine_mm.rowSums(e, pipes, 64, p.att, p.sums, M * H, K);
+    affine_mm.denseBatchBm(e, pipes, p.att, p.sums, q, p.vals, M, H, .{ .x_row = @intCast(H * K), .y_row = @intCast(H * c.v_dim), .sums_row = @intCast(H), .x_batch = @intCast(K), .y_batch = @intCast(c.v_dim), .sums_batch = 1, .w_batch = @intCast(per) }, if (p.mm.m3_fast) 32 else 64);
 }
 
 /// The index scores' tile rows: 128 (a row's queries read once for 64 blocks), 64 where that leaves the GPU half idle.
@@ -459,7 +480,7 @@ fn mla(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, mi: usize, w:
             p.sums,
         ); // mlx-lm's embed_q
     } else if (fwd.on(x, "mla_absorb")) {
-        e.setPipeline(if (c.tp > 1) x.k.absorb_nax_tp else x.k.absorb_nax); // the row kernel's qvm, weights in three bf16 parts
+        e.setPipeline(if (w.kv_b.bits == 8) (if (c.tp > 1) x.k.absorb_nax_tp_q8 else x.k.absorb_nax_q8) else (if (c.tp > 1) x.k.absorb_nax_tp else x.k.absorb_nax)); // the row kernel's qvm, weights in three bf16 parts
         bind(e, 0, .{ w.kv_b.w, w.kv_b.s, w.kv_b.b, p.qp, p.ql });
         e.setValue([2]i32{ @intCast(M), @intCast(c.qrProj()) }, 5);
         e.dispatchGroups(size(c.kv_lora / 64, (M + 63) / 64, c.mla_heads), size(128, 1, 1));

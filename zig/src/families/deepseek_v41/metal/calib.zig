@@ -19,6 +19,7 @@ const ingest_rows = 3;
 pub const Subject = struct {
     t: *target_.Target,
     ad: ?*pass_.Pass,
+    pass: ?host.iface.Pass = null,
     slots: u32,
     limit: u32,
     vocab: u32,
@@ -102,7 +103,11 @@ const Held = struct {
         const wiped = wipe(h.s.t);
         if (h.s.report) |r| r.* = .{ .prompts = now.prompts - h.stats.prompts, .prompt_rows = now.prompt_rows - h.stats.prompt_rows, .windows = now.windows - h.stats.windows, .wiped = wiped };
         h.s.t.stats = h.stats;
-        if (h.s.ad) |p| for (0..h.s.slots) |i| p.pass().reset(@intCast(i));
+        if (h.s.pass) |p| {
+            for (0..h.s.slots) |i| p.reset(@intCast(i));
+        } else if (h.s.ad) |p| {
+            for (0..h.s.slots) |i| p.pass().reset(@intCast(i));
+        }
     }
 };
 
@@ -117,7 +122,7 @@ pub fn run(gpa: Allocator, io: std.Io, dir: []const u8, k: calib_env.Knobs, want
     const dev: calib_lanes.Device = .{
         .ctx = &rig,
         .target = s.t.target(),
-        .pass = if (s.ad) |p| p.pass() else null,
+        .pass = s.pass orelse if (s.ad) |p| p.pass() else null,
         .slots = s.slots,
         .limit = s.limit,
         .rows = @min(cm.max_rows, pipelines.max_rows),
@@ -130,7 +135,7 @@ pub fn run(gpa: Allocator, io: std.Io, dir: []const u8, k: calib_env.Knobs, want
         .drop_window = Rig.drop,
         .detach = Rig.detach,
         .ingest = if (s.ad != null) Rig.ingest else null,
-        .wide = &cm.launch_wide,
+        .wide = if (pipelines.max_rows >= 64) &cm.wide else &cm.launch_wide,
         .base = cm.launch_bound,
         .store = std.ascii.eqlIgnoreCase(mode, "zig"),
     };

@@ -42,11 +42,28 @@ fn addr(b: ?mtl.Buffer, off: usize) u64 {
 
 /// Every buffer of the launch's slots declared on `e` in one call: run once an encoder before its first `table`.
 pub fn declare(x: *const Ctx, e: mtl.ComputeEncoder) void {
+    declareRange(x, e, 0, x.c.layers);
+}
+
+/// Declare only the slot buffers touched by layers `[lo, hi)` (plus their KV sources) — cuts redundant residency work by ~5x.
+pub fn declareRange(x: *const Ctx, e: mtl.ComputeEncoder, lo: usize, hi: usize) void {
     if (!many(x)) return;
+    const c = x.c;
+    var layer_mask: [64]bool = @splat(false);
+    const end = @min(hi, c.layers);
+    for (lo..end) |l| {
+        layer_mask[l] = true;
+        if (c.compressRatio(@intCast(l)) > 0) {
+            if (c.kvSource(@intCast(l))) |src_l| {
+                if (src_l < 64) layer_mask[src_l] = true;
+            }
+        }
+    }
     var ids: [512]mtl.objc.Id = undefined;
     var n: usize = 0;
     const use = mtl.ResourceUsage.read | mtl.ResourceUsage.write;
-    for (x.segs) |sg| for (sg.slot.regions) |*region| {
+    for (x.segs) |sg| for (sg.slot.regions, 0..) |*region, l| {
+        if (l < 64 and !layer_mask[l]) continue;
         if (n + 5 > ids.len) {
             e.useResources(ids[0..n], use);
             n = 0;
@@ -73,13 +90,13 @@ pub fn table(x: *const Ctx, l: u32) !Ref {
         const region = &sg.slot.regions[l];
         const src = sg.slot.source(c, l);
         out[j] = .{
-            .window = region.window.gpuAddress(),
-            .pool = addr(region.pool, region.pool_off),
-            .keys = addr(region.keys, region.keys_off),
-            .carry = addr(region.carry, 0),
-            .inputs = addr(region.inputs, 0),
-            .comp = if (src) |r| r.pool.?.gpuAddress() + r.pool_off else region.window.gpuAddress(),
-            .ikeys = if (src) |r| addr(r.keys, r.keys_off) else 0,
+            .window = region.win_addr,
+            .pool = region.pool_addr,
+            .keys = region.keys_addr,
+            .carry = region.carry_addr,
+            .inputs = region.inputs_addr,
+            .comp = if (src) |r| r.pool_addr else region.win_addr,
+            .ikeys = if (src) |r| r.keys_addr else 0,
             .base = sg.r0,
             .rows = sg.n,
             .nkeys = if (ratio > 0) (sg.p0 + sg.n) / ratio else 0,

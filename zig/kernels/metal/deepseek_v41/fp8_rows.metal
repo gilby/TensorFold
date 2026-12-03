@@ -186,6 +186,7 @@ template [[host_name("tf_dsv41_fp8_finish_bf16")]] [[kernel]] decltype(tf_dsv41_
 struct TfDsv41Fp8WArgs {
   uint K, N, R, groups, tiles, blocks;
   long xs, ws, ss, ys; // byte strides between the launches of a batch (grid y)
+  uint xrs, yrs; // row strides in elements (0 = K, N)
 };
 
 // Part and finish in one group: simdgroup t is tile t of CL * NB columns; the roots meet in the same zero-padded tree.
@@ -225,7 +226,7 @@ template <uint RT, uint NB, uint CL, typename T>
       for (uint nb = 0; nb < NB; ++nb) tf_dsv41_w16(raw[nb][h], tf_dsv41_scale(code[nb]), w[nb]);
       for (uint r = 0; r < RT; ++r) {
         if (r >= a.R) break;
-        const ulong at = ulong(r) * (a.K / 8) + 4 * g + 2 * h;
+        const ulong at = ulong(r) * ((a.xrs ? a.xrs : a.K) / 8) + 4 * g + 2 * h;
         float x[16];
         tf_dsv41_x16(X[at], X[at + 1], x);
         for (uint i = 0; i < 16; ++i)
@@ -247,8 +248,14 @@ template <uint RT, uint NB, uint CL, typename T>
     if (r >= a.R) continue;
     float v = lane < a.tiles ? roots[(lane * BW + col) * RT + r] : 0.0f;
     for (uint m = 1; m < 32; m *= 2) v += simd_shuffle_xor(v, m);
-    if (lane == 0) Y[ulong(r) * a.N + blk * BW + col] = T(v);
+    if (lane == 0) Y[ulong(r) * (a.yrs ? a.yrs : a.N) + blk * BW + col] = T(v);
   }
+}
+
+// Four weights of a word on the fast path: unscaled half->float (value / 256) when power-of-2 scale is hoisted once per 32-group.
+inline void tf_dsv41_w4_unscaled(uint word, thread float (&w)[4]) {
+  const half2 a = tf_dsv41_h2(word), b = tf_dsv41_h2(word >> 8);
+  w[0] = float(a.x), w[1] = float(b.x), w[2] = float(a.y), w[3] = float(b.y);
 }
 
 // Four weights of a word on the fast path: tf_dsv41_w16's values for its bytes 0..3.
@@ -257,7 +264,7 @@ inline void tf_dsv41_w4(uint word, float x256, thread float (&w)[4]) {
   w[0] = float(a.x) * x256, w[1] = float(b.x) * x256, w[2] = float(a.y) * x256, w[3] = float(b.y) * x256;
 }
 
-// tf_dsv41_fp8_whole decoding each word at its use, X 8 bytes a time: same chains and tree; rows past R repeat R - 1.
+// tf_dsv41_fp8_whole decoding each word at its use, X 8 bytes a time: same chains and tree; NSG=tiles, hoisted scale!
 template <uint RT, uint NB, uint CL, typename T>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void tf_dsv41_fp8_lean(
     const device uchar* X0 [[buffer(0)]], const device uchar* W0 [[buffer(1)]],
@@ -287,35 +294,38 @@ template <uint RT, uint NB, uint CL, typename T>
     raw[nb][1] = W[ulong(n) * (a.K / 16) + 2 * gs + 1];
     code[nb] = S[ulong(n / 32) * a.groups + gs];
   }
-  // the fast path when no code of the lane is NaN and no scale is past 2^120, else tf_dsv41_w16 (the same values)
   bool fast = true;
   float x256[NB];
   for (uint nb = 0; nb < NB; ++nb) {
     const uint4 m0 = (raw[nb][0] & 0x7F7F7F7Fu) + 0x01010101u, m1 = (raw[nb][1] & 0x7F7F7F7Fu) + 0x01010101u;
-    fast = fast && code[nb] <= 247u && !any(((m0 | m1) & 0x80808080u) != 0u);
+    fast = fast && code[nb] >= 24u && code[nb] <= 247u && !any(((m0 | m1) & 0x80808080u) != 0u);
     x256[nb] = tf_dsv41_scale(code[nb]).x256;
   }
   if (g < a.groups && fast) {
     const device uint2* X2 = (const device uint2*)X;
+    const uint xrs4 = (a.xrs ? a.xrs : a.K) / 4;
     for (uint h = 0; h < 2; ++h)
       for (uint q = 0; q < 4; ++q) {
         float w[NB][4];
-        for (uint nb = 0; nb < NB; ++nb) tf_dsv41_w4(raw[nb][h][q], x256[nb], w[nb]);
+        for (uint nb = 0; nb < NB; ++nb) tf_dsv41_w4_unscaled(raw[nb][h][q], w[nb]);
         for (uint r = 0; r < RT; ++r) {
-          const uint2 xq = X2[ulong(min(r, a.R - 1)) * (a.K / 4) + 8 * g + 4 * h + q];
+          const uint2 xq = X2[ulong(min(r, a.R - 1)) * xrs4 + 8 * g + 4 * h + q];
           const float x[4] = {tf_dsv41_bf16(xq.x & 0xFFFFu), tf_dsv41_bf16(xq.x >> 16), tf_dsv41_bf16(xq.y & 0xFFFFu),
                               tf_dsv41_bf16(xq.y >> 16)};
           for (uint i = 0; i < 4; ++i)
             for (uint nb = 0; nb < NB; ++nb) acc[nb][r] = tf_dsv41_step(acc[nb][r], x[i], w[nb][i]);
         }
       }
+    for (uint nb = 0; nb < NB; ++nb)
+      for (uint r = 0; r < RT; ++r) acc[nb][r] *= x256[nb];
   } else if (g < a.groups) {
+    const uint xrs8 = (a.xrs ? a.xrs : a.K) / 8;
     for (uint h = 0; h < 2; ++h) {
       float w[NB][16];
       for (uint nb = 0; nb < NB; ++nb) tf_dsv41_w16(raw[nb][h], tf_dsv41_scale(code[nb]), w[nb]);
       for (uint r = 0; r < RT; ++r) {
         if (r >= a.R) break;
-        const ulong at = ulong(r) * (a.K / 8) + 4 * g + 2 * h;
+        const ulong at = ulong(r) * xrs8 + 4 * g + 2 * h;
         float x[16];
         tf_dsv41_x16(X[at], X[at + 1], x);
         for (uint i = 0; i < 16; ++i)
@@ -336,7 +346,7 @@ template <uint RT, uint NB, uint CL, typename T>
     if (r >= a.R) continue;
     float v = lane < a.tiles ? roots[(lane * BW + col) * RT + r] : 0.0f;
     for (uint m = 1; m < 32; m *= 2) v += simd_shuffle_xor(v, m);
-    if (lane == 0) Y[ulong(r) * a.N + blk * BW + col] = T(v);
+    if (lane == 0) Y[ulong(r) * (a.yrs ? a.yrs : a.N) + blk * BW + col] = T(v);
   }
 }
 
@@ -365,3 +375,131 @@ TF_WHOLE_TIER(5)
 TF_WHOLE_TIER(6)
 TF_WHOLE_TIER(8)
 TF_WHOLE_TIER(16)
+
+struct TfDsv41Fp8RopeArgs {
+  uint K, N, R, groups, tiles, blocks;
+  uint head_dim, positions;
+};
+
+#pragma clang fp contract(off)
+inline void tf_dsv41_fp8_rope_pair(float x0, float x1, float cv, float sv, device bfloat* dst) {
+  dst[0] = bfloat(x0 * cv - x1 * sv);
+  dst[1] = bfloat(x0 * sv + x1 * cv);
+}
+#pragma clang fp contract(on)
+
+// R28.3: Fused `wq_b` (CL=4, NB=1 lean FP8, NSG=tiles) + inline `q_rope` epilogue on the last 64 dims of each head (0-ULP!).
+// Eliminates 40 `g.rope` launches + 20 full SWA barriers + 40 64-KiB `s.q` HBM round-trips at R = 1..5.
+template <uint RT>
+[[kernel, max_total_threads_per_threadgroup(1024)]] void tf_dsv41_fp8_wf_rope(
+    const device uchar* X0 [[buffer(0)]], const device uchar* W0 [[buffer(1)]],
+    const device uchar* S0 [[buffer(2)]], device bfloat* Y [[buffer(3)]],
+    const device int* POS [[buffer(4)]], const device float* CS [[buffer(5)]],
+    constant TfDsv41Fp8RopeArgs& a [[buffer(6)]], uint tg_x [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint tile [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]]) {
+  constexpr uint BW = 4u;
+  constexpr uint GL = 8u;
+  threadgroup float roots[32u * BW * RT];
+  threadgroup float rvals[BW * RT];
+  const device uint4* X = (const device uint4*)X0;
+  const device uint4* W = (const device uint4*)W0;
+  const device uchar* S = S0;
+  const uint c = lane / GL, gl = lane % GL;
+  const uint g = tile * GL + gl;
+  const uint blk = tg_x;
+  float acc[RT];
+  #pragma unroll
+  for (uint r = 0u; r < RT; ++r) acc[r] = 0.0f;
+  const uint gs = min(g, a.groups - 1u);
+  const uint n = blk * BW + c;
+  const uint4 raw0 = W[ulong(n) * (a.K / 16u) + 2u * gs];
+  const uint4 raw1 = W[ulong(n) * (a.K / 16u) + 2u * gs + 1u];
+  const uint code = S[ulong(n / 32u) * a.groups + gs];
+  const uint4 m0 = (raw0 & 0x7F7F7F7Fu) + 0x01010101u, m1 = (raw1 & 0x7F7F7F7Fu) + 0x01010101u;
+  const bool fast = code >= 24u && code <= 247u && !any(((m0 | m1) & 0x80808080u) != 0u);
+  const float x256 = tf_dsv41_scale(code).x256;
+  if (g < a.groups && fast) {
+    const device uint2* X2 = (const device uint2*)X;
+    const uint xrs4 = a.K / 4u;
+    for (uint h = 0u; h < 2u; ++h) {
+      const uint4 rawh = (h == 0u) ? raw0 : raw1;
+      for (uint q = 0u; q < 4u; ++q) {
+        float w[4];
+        tf_dsv41_w4_unscaled(rawh[q], w);
+        for (uint r = 0u; r < RT; ++r) {
+          const uint2 xq = X2[ulong(min(r, a.R - 1u)) * xrs4 + 8u * g + 4u * h + q];
+          const float x[4] = {tf_dsv41_bf16(xq.x & 0xFFFFu), tf_dsv41_bf16(xq.x >> 16),
+                              tf_dsv41_bf16(xq.y & 0xFFFFu), tf_dsv41_bf16(xq.y >> 16)};
+          #pragma unroll
+          for (uint i = 0u; i < 4u; ++i) acc[r] = tf_dsv41_step(acc[r], x[i], w[i]);
+        }
+      }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < RT; ++r) acc[r] *= x256;
+  } else if (g < a.groups) {
+    const uint xrs8 = a.K / 8u;
+    for (uint h = 0u; h < 2u; ++h) {
+      float w[16];
+      tf_dsv41_w16((h == 0u) ? raw0 : raw1, tf_dsv41_scale(code), w);
+      for (uint r = 0u; r < RT; ++r) {
+        if (r >= a.R) break;
+        const ulong at = ulong(r) * xrs8 + 4u * g + 2u * h;
+        float x[16];
+        tf_dsv41_x16(X[at], X[at + 1u], x);
+        for (uint i = 0u; i < 16u; ++i) acc[r] = tf_dsv41_step(acc[r], x[i], w[i]);
+      }
+    }
+  }
+  for (uint r = 0u; r < RT; ++r) {
+    float v = acc[r];
+    for (uint m = 1u; m < GL; m *= 2u) v += simd_shuffle_xor(v, m);
+    if (gl == 0u) roots[(tile * BW + c) * RT + r] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint h_off = (blk * BW) % a.head_dim;
+  const bool do_rope = (h_off + 64u >= a.head_dim);
+  for (uint o = tile; o < BW * RT; o += nsg) {
+    const uint col = o / RT, r = o % RT;
+    if (r >= a.R) continue;
+    float v = lane < a.tiles ? roots[(lane * BW + col) * RT + r] : 0.0f;
+    for (uint m = 1u; m < 32u; m *= 2u) v += simd_shuffle_xor(v, m);
+    if (lane == 0u) {
+      if (do_rope) {
+        rvals[r * BW + col] = float(bfloat(v));
+      } else {
+        Y[ulong(r) * a.N + blk * BW + col] = bfloat(v);
+      }
+    }
+  }
+  if (do_rope) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tile == 0u && lane < 2u * a.R) {
+      const uint r = lane >> 1u;
+      const uint pair = lane & 1u;
+      const uint c0 = blk * BW + 2u * pair;
+      const float x0 = rvals[r * BW + 2u * pair];
+      const float x1 = rvals[r * BW + 2u * pair + 1u];
+      const int pos = POS[r];
+      device bfloat* dst = Y + ulong(r) * a.N + c0;
+      if (pos >= 0 && uint(pos) < a.positions) {
+        const uint pr = ((h_off - (a.head_dim - 64u)) >> 1u) + pair;
+        const float cv = CS[ulong(uint(pos)) * 64u + pr];
+        const float sv = CS[ulong(uint(pos)) * 64u + 32u + pr];
+        tf_dsv41_fp8_rope_pair(x0, x1, cv, sv, dst);
+      } else {
+        dst[0] = bfloat(x0);
+        dst[1] = bfloat(x1);
+      }
+    }
+  }
+}
+
+#define TF_WF_ROPE(RT) \
+  template [[host_name("tf_dsv41_fp8_wf_rope_r" #RT "_bf16")]] [[kernel]] decltype(tf_dsv41_fp8_wf_rope<RT>) tf_dsv41_fp8_wf_rope<RT>;
+TF_WF_ROPE(1)
+TF_WF_ROPE(2)
+TF_WF_ROPE(3)
+TF_WF_ROPE(4)
+TF_WF_ROPE(5)

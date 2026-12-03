@@ -49,6 +49,66 @@ pub fn block(x: *const Ctx, e: mtl.ComputeEncoder, w: *const wts.Moe, x_in: Ref,
         if (s & Class.exchange == 0) ep.send(e, sc.ye, rows, on(x, "x_pack") and on(x, "x_locpost"), on(x, "x_locpost"));
         if (s & Class.shared == 0) experts(x, e, w, x_in, rows, 1, .{ sc.none, sc.none, sc.none });
         if (s & Class.exchange == 0 and on(x, "x_unpack")) ep.receive(e, sc.ye, rows);
+    } else if (w.sioq) |*nl| {
+        if (nl.down_is_affine) {
+            const fuse_dn = wide.moeDownOne(parts(w)) and (s & (Class.shared | Class.routed) == 0) and
+                on(x, "s_gateup") and on(x, "s_down") and on(x, "e_gateup") and on(x, "e_down") and
+                w.sh_gate_up.more == 0;
+            if (fuse_dn) {
+                wide.glu(&x.k.wide.?, e, w.sh_gate_up, c.moe_inter, x_in, sc.acts, rows, c.swiglu_limit);
+                if (s & Class.route == 0) route(x, e, w, x_in, rows);
+                wide.sioq.dispatch.moeDecodeGateUpToBf16(&x.k.wide.?.sioq.?, e, nl, .{
+                    .x_in = x_in,
+                    .uids = sc.uids,
+                    .umem = sc.umem,
+                    .ucount = sc.ucount,
+                    .wts = sc.wts,
+                    .ye = sc.ye,
+                }, sc.act, rows, c.topk, c.experts, c.swiglu_limit);
+                wide.moeDown(
+                    &x.k.wide.?,
+                    e,
+                    parts(w),
+                    c.experts,
+                    c.topk,
+                    .{ .x = x_in, .ids = sc.pick, .act = sc.act, .acts = sc.acts, .ye = sc.ye, .ys = sc.ys },
+                    rows,
+                    .{ .ids = sc.uids, .members = sc.umem, .count = sc.ucount },
+                );
+            } else {
+                if (s & Class.shared == 0) experts(x, e, w, x_in, rows, 1, .{ sc.none, sc.none, sc.none });
+                if (s & Class.route == 0) route(x, e, w, x_in, rows);
+                if (s & Class.routed == 0) {
+                    if (on(x, "e_gateup")) wide.sioq.dispatch.moeDecodeGateUpToBf16(&x.k.wide.?.sioq.?, e, nl, .{
+                        .x_in = x_in,
+                        .uids = sc.uids,
+                        .umem = sc.umem,
+                        .ucount = sc.ucount,
+                        .wts = sc.wts,
+                        .ye = sc.ye,
+                    }, sc.act, rows, c.topk, c.experts, c.swiglu_limit);
+                    if (on(x, "e_down")) wide.byIds(&x.k.wide.?, e, .{ .w = w.down, .experts = c.experts, .repeat = 1 }, sc.act, sc.pick, sc.ye, rows * c.topk);
+                }
+            }
+        } else {
+            const full = (s & (Class.shared | Class.routed | Class.combine) == 0) and on(x, "combine");
+            if (s & Class.shared == 0) experts(x, e, w, x_in, rows, 1, .{ sc.none, sc.none, sc.none });
+            if (s & Class.route == 0) route(x, e, w, x_in, rows);
+            if (full or s & Class.routed == 0) {
+                wide.sioq.dispatch.moeDecode(&x.k.wide.?.sioq.?, e, nl, .{
+                    .x_in = x_in,
+                    .uids = sc.uids,
+                    .umem = sc.umem,
+                    .ucount = sc.ucount,
+                    .wts = sc.wts,
+                    .ye = sc.ye,
+                    .ys = sc.ys,
+                    .branch = sc.branch,
+                    .fuse_combine = full,
+                }, rows, c.topk, c.experts, c.swiglu_limit);
+                if (full) return false;
+            }
+        }
     } else if (w.tfq3) |*tl| {
         const full = (s & (Class.shared | Class.routed | Class.combine) == 0) and on(x, "combine");
         const fuse_pw_sh = wide.tfq3.sharedFusion(w.sh_gate_up, w.sh_down, tl.has_5b, c.hidden, c.moe_inter, on(x, "s_gateup") and on(x, "s_down"), full);

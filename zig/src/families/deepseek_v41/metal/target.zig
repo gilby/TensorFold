@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const host = @import("dsv41");
 const kv = @import("kv.zig");
+const ctx_ = @import("ctx.zig");
 const rope = @import("rope.zig");
 const launch_ = @import("target_launch.zig");
 const scratch = @import("scratch.zig");
@@ -54,11 +55,13 @@ pub const Options = struct {
     /// the weights' residency owner, which the target's own buffers join inside its load limit (null: none join)
     resident: ?*mtl.resident.Resident = null,
     pool: ?pool_.Setting = null, // TF_DSV41_POOL_TOKENS: null keeps `limit` positions per slot
+    dfly: bool = false,
+    dspark_taps: bool = true,
 };
 /// The drafter's work behind a window: `queue` right after its command buffers, `drain` before the target writes.
 pub const Behind = struct {
     ctx: *anyopaque,
-    queue: *const fn (ctx: *anyopaque, group: []const iface.Segment, logits: mtl.Buffer, off: usize, taps: mtl.Buffer) void,
+    queue: *const fn (ctx: *anyopaque, group: []const iface.Segment, logits: mtl.Buffer, off: usize, taps: []const mtl.Buffer) void,
     drain: *const fn (ctx: *anyopaque) anyerror!void,
 };
 /// What the target did, for the tests and the logs; `most_between`: the most launches between two of a prompt's pieces.
@@ -114,11 +117,13 @@ pub const Target = struct {
         errdefer a.free(slots);
         var made: usize = 0;
         errdefer for (slots[0..made]) |*s| freeSlot(a, s);
-        const cap = try prompt.tailRows(c, opt.prompt);
+        const cap = if (opt.prompt.full) opt.limit else try prompt.tailRows(c, opt.prompt);
         const ptb = @max(4, @as(usize, ringRows(c)) * tapWidth(c) * 2);
         for (slots) |*s| {
             var st = if (t.pbufs) |*pb| try kv.Slot.initShared(a, env.device, c, pb.shared()) else try kv.Slot.init(a, env.device, c, opt.limit);
             errdefer st.deinit();
+            if (opt.dfly) try st.enableDfly(env.device, c);
+            if (!opt.dspark_taps) st.disableTaps();
             var tail = try prompt.Tail.init(env.device, c, cap);
             errdefer tail.deinit();
             const ptaps = try env.device.buffer(ptb, mtl.ResourceOptions.shared);
@@ -147,6 +152,28 @@ pub const Target = struct {
     }
     fn ownBuffers(t: *const Target, out: *std.ArrayList(mtl.Buffer)) !void {
         try out.appendSlice(t.a, &.{ t.b.buf, t.pr.s.buf, t.pr.b.buf, t.env.s.buf, t.env.tables.window, t.env.tables.compressed });
+        if (t.env.p.sioq) |*nx| {
+            try out.appendSlice(t.a, &.{
+                nx.x_half_buf,
+                nx.gate_f32_buf,
+                nx.up_f32_buf,
+                nx.act_half_buf,
+                nx.y_f32_buf,
+                nx.jobs_buf,
+                nx.grouped_rows_buf,
+                nx.grouped_wts_ones_buf,
+                nx.grouped_wts_route_buf,
+                nx.slot_is_rot_buf,
+                nx.indirect_buf,
+                nx.small_slots_buf,
+                nx.dec_tiles_buf,
+                nx.topk_cand_buf,
+                nx.dummy_buf,
+                nx.zero_sout_buf,
+                nx.cert_ub_buf,
+                nx.cert_scratch_buf,
+            });
+        }
         try pooled.appendBuffers(t, out);
         for (t.slots) |*s| {
             for (s.kv.regions) |r| {
@@ -155,6 +182,8 @@ pub const Target = struct {
                 inline for (.{ "carry", "inputs" }) |f| if (@field(r, f)) |b| try out.append(t.a, b);
             }
             if (s.kv.taps) |b| try out.append(t.a, b);
+            if (s.kv.dfly_sel) |b| try out.append(t.a, b);
+            if (s.kv.dfly_hfn) |b| try out.append(t.a, b);
             try out.appendSlice(t.a, &.{ s.tail.x, s.tail.pre, s.ptaps });
         }
     }
@@ -169,6 +198,16 @@ pub const Target = struct {
         if (s.image_rows) |*r| r.deinit();
     }
     pub fn deinit(t: *Target) void {
+        if (t.env.p.sioq) |*nx| {
+            const cs = pipelines.sioq.certStats(nx);
+            if (cs[0] + cs[1] > 0) {
+                std.log.info("dsv41 cert_head: {d} certified, {d} fallback ({d:.2}% certified)", .{
+                    cs[0],
+                    cs[1],
+                    100.0 * @as(f64, @floatFromInt(cs[0])) / @as(f64, @floatFromInt(cs[0] + cs[1])),
+                });
+            }
+        }
         t.tree.deinit(t);
         if (t.joined) {
             var bufs: std.ArrayList(mtl.Buffer) = .empty;
@@ -199,7 +238,7 @@ pub const Target = struct {
     }
 
     pub fn target(t: *Target) iface.Target {
-        return .{ .ptr = t, .vtable = &.{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit } };
+        return .{ .ptr = t, .vtable = &.{ .prefill = prefill, .prefill_many = prefillMany, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit } };
     }
 
     pub fn self(ptr: *anyopaque) *Target {
@@ -207,7 +246,7 @@ pub const Target = struct {
     }
 
     /// The drafter's queued work done before the target writes what it reads.
-    fn drainBehind(t: *Target) !void {
+    pub fn drainBehind(t: *Target) !void {
         if (t.behind) |b| try b.drain(b.ctx);
     }
 
@@ -255,6 +294,44 @@ pub const Target = struct {
         return out;
     }
 
+    /// R33.1: Shared single-prompt `runPrefillBatch` fast path for cold short prompts (`<= kv.windowSlots(c)` = 144 tokens),
+    /// ensuring 0-ULP `alone == prefillMany` exactness without KV window ring wraparound/overwrite.
+    pub fn tryShortPrefillBatch(t: *Target, s: *Slot, smp: ?lanes.Sampling, draw: u64) !?u32 {
+        const prompt_ids = s.hist.items;
+        const keeps = t.keepPoints(prompt_ids, s.resumed);
+        const max_win = kv.windowSlots(t.env.c);
+        const allow_batch = (std.c.getenv("TF_DSV41_PREFILL_MANY") == null or std.c.getenv("TF_DSV41_PREFILL_MANY").?[0] != '0');
+        if (!allow_batch or t.env.p.sioq == null or !t.env.p.sioq.?.has_nax or s.resumed != 0 or s.tail.end != 0 or s.image_rows != null or prompt_ids.len == 0 or prompt_ids.len > max_win or keeps[0] != 0 or keeps[1] != 0) {
+            return null;
+        }
+        const c = t.env.c;
+        const V: usize = c.vocab;
+        const n: u32 = @intCast(prompt_ids.len);
+        const run_one = [_]Run{.{ .kv = &s.kv, .ids = prompt_ids, .start = 0, .lookback = &.{} }};
+        launch_.runPrefillBatch(t, &run_one) catch |e| return t.fail(e);
+        const lg = t.b.logitsOf(c, n);
+        const last_logits = lg[(n - 1) * V ..][0..V];
+        dumpLogitsIfEnv(last_logits);
+        s.base = 0;
+        s.rows = n;
+        t.commitTaps(s, n);
+        t.promptTaps(s, n);
+        const first = try pick.choose(t, last_logits, draw, smp);
+        s.base = n;
+        s.live = true;
+        s.open = false;
+        s.whole = true;
+        s.tail.end = n;
+        s.tail.done = n;
+        t.stats.prompt_rows += n;
+        if (t.cache.on()) {
+            t.cache.save(c, &s.kv, s.hist.items, s.ring, last_logits) catch {};
+        }
+        if (t.env.p.sioq) |*nx| pipelines.sioq.flushRouteHist(nx);
+        t.stats.launches += 1;
+        return first;
+    }
+
     fn prefill(ptr: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw: u64) anyerror!u32 {
         const t = self(ptr);
         const st = try t.startPrompt(slot, ids);
@@ -262,10 +339,94 @@ pub const Target = struct {
         const s = st.s;
         const prompt_ids = s.hist.items; // image positions carry their virtual ids
         if (st.hit) |e| if (e.ids.len == prompt_ids.len) return t.endPrompt(s, e.logits.?, smp, draw);
+        if (try t.tryShortPrefillBatch(s, smp, draw)) |tok| return tok;
         // states later prompts can resume from that share less than all of this one (kept as the prompt passes them)
         for (t.keepPoints(prompt_ids, s.resumed)) |end| if (end > 0) try t.keepAt(s, end);
         t.pr.run(t.promptEnv(), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
         return t.endPrompt(s, null, smp, draw);
+    }
+
+    /// R33.1: Batched request-isolated short-prompt prefill over <= R (448) row sub-batches via `launch_.runPrefillBatch`
+    /// (one batched Engram host pass + one batched NAX GPU forward per sub-batch, 0-ULP identical to single short prefill!).
+    fn prefillMany(ptr: *anyopaque, items: []const iface.Target.BatchPrompt, firsts: []u32) anyerror!bool {
+        const t = self(ptr);
+        if (std.c.getenv("TF_DSV41_PREFILL_MANY")) |v| if (v[0] == '0') return false;
+        if (t.env.p.sioq == null or !t.env.p.sioq.?.has_nax) return false;
+        if (items.len < 2 or items.len != firsts.len) return false;
+        const c = t.env.c;
+        const V: usize = c.vocab;
+        const max_win = kv.windowSlots(c);
+        // Validate every item fits in one window ring (<= 144), has no images, no duplicate slots, and no cache hits.
+        for (items, 0..) |it, i| {
+            if (it.slot >= t.slots.len) return false;
+            const s = &t.slots[it.slot];
+            if (s.live or s.filling or s.images.len > 0) return false;
+            if (it.ids.len == 0 or it.ids.len > max_win or it.ids.len >= t.opt.limit) return false;
+            for (items[0..i]) |prev| if (prev.slot == it.slot) return false;
+            if (t.cache.on() and t.cache.best(it.ids) != null) return false;
+            for (it.ids) |id| if (id >= c.vocab) return false;
+        }
+        try t.drainBehind();
+        // R39.2: Issue ONE deduplicated parallel Engram prefetch wave across ALL queued prompts before sub-batch 0
+        // so sub-batches 1..N overlap NVMe I/O with sub-batch 0's GPU forward and deduplicate shared n-grams!
+        if (t.env.lookup) |l| {
+            const batch_engram = (std.c.getenv("TF_DSV41_ENGRAM_BATCH") == null or std.c.getenv("TF_DSV41_ENGRAM_BATCH").?[0] != '0');
+            if (batch_engram and items.len <= 64) {
+                var all_pieces: [64]forward.Piece = undefined;
+                for (items, 0..) |it, i| all_pieces[i] = .{ .ids = it.ids, .lookback = &.{} };
+                forward.prefetchRows(all_pieces[0..items.len], l);
+            }
+        }
+        var from: usize = 0;
+        while (from < items.len) {
+            var rows_sum: u32 = 0;
+            var to = from;
+            while (to < items.len and (to - from) < ctx_.max_segs and rows_sum + items[to].ids.len <= R) : (to += 1) {
+                rows_sum += @intCast(items[to].ids.len);
+            }
+            if (to == from) return false;
+            const sub = items[from..to];
+            var runs: [ctx_.max_segs]Run = undefined;
+            var started: usize = 0;
+            errdefer for (sub[0..started]) |it| {
+                t.slots[it.slot].live = false;
+                pooled.giveBackAll(t, it.slot);
+            };
+            for (sub, 0..) |it, j| {
+                const st = try t.startPrompt(it.slot, it.ids);
+                started = j + 1;
+                runs[j] = .{ .kv = &st.s.kv, .ids = st.s.hist.items, .start = 0, .lookback = &.{} };
+            }
+            launch_.runPrefillBatch(t, runs[0..sub.len]) catch |e| return t.fail(e);
+            const lg = t.b.logitsOf(c, rows_sum);
+            var r0: usize = 0;
+            for (sub, 0..) |it, j| {
+                const s = &t.slots[it.slot];
+                const n: u32 = @intCast(it.ids.len);
+                const last_logits = lg[(r0 + n - 1) * V ..][0..V];
+                dumpLogitsIfEnv(last_logits);
+                s.base = 0;
+                s.rows = n;
+                t.commitTaps(s, n);
+                t.promptTaps(s, n);
+                firsts[from + j] = try pick.choose(t, last_logits, it.draw, it.sampling);
+                s.base = n;
+                s.live = true;
+                s.open = false;
+                s.whole = true;
+                s.tail.end = n;
+                s.tail.done = n;
+                t.stats.prompt_rows += n;
+                if (t.cache.on() and t.keepPoints(s.hist.items, 0)[1] == 0) {
+                    t.cache.save(c, &s.kv, s.hist.items, s.ring, last_logits) catch {};
+                }
+                r0 += n;
+            }
+            if (t.env.p.sioq) |*nx| pipelines.sioq.flushRouteHist(nx);
+            t.stats.launches += 1;
+            from = to;
+        }
+        return true;
     }
 
     /// A prompt's start on a free slot: a kept state that starts it (restored), else the slot cleared; ids recorded.
@@ -330,10 +491,25 @@ pub const Target = struct {
 
     /// The taps rows the last prompt run wrote, its rows before `end`, into the ring.
     fn ringTaps(t: *const Target, s: *Slot, end: u32) void {
+        if (s.kv.taps == null) return;
         const c = t.env.c;
         const tr = t.pr.tapRows(c);
         for (0..t.pr.taps) |i| t.ringPut(s, end - t.pr.taps + i, tr[i * tapWidth(c) ..][0..tapWidth(c)]);
     }
+
+fn dumpLogitsIfEnv(logits: []const f32) void {
+    const raw = std.c.getenv("TF_DSV41_DUMP_LOGITS") orelse return;
+    const fd = std.c.open(raw, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    const bytes = std.mem.sliceAsBytes(logits);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.c.write(fd, bytes.ptr + off, bytes.len - off);
+        if (n <= 0) break;
+        off += @intCast(n);
+    }
+}
 
     /// The prompt's rows are in (`hit`: a kept state's logits, else the prompt head's): taps, choice, the slot live.
     pub fn endPrompt(t: *Target, s: *Slot, hit: ?[]const f32, smp: ?lanes.Sampling, draw: u64) !u32 {
@@ -350,6 +526,8 @@ pub const Target = struct {
             logits = all[(t.pr.head - 1) * V ..][0..V];
             t.ringTaps(s, n);
         }
+        dumpLogitsIfEnv(logits);
+        if (t.env.p.sioq) |*nx| pipelines.sioq.flushRouteHist(nx);
         t.promptTaps(s, n);
         const choice = try pick.choose(t, logits, draw, smp);
         s.base = n;
@@ -370,8 +548,8 @@ pub const Target = struct {
         if (std.mem.indexOfScalar(u32, ids, c.user)) |u| {
             if (u >= min_shared and u > at) out[0] = @intCast(u);
         }
-        // the next turn renders this turn's <think> as </think>, so it shares the prompt but that tag
-        if (n >= 2 and ids[n - 1] == c.think_open and ids[n - 2] == c.assistant and n - 1 > @max(at, out[0])) out[1] = @intCast(n - 1);
+        // the next turn renders this turn's <think> as </think>, so it shares the prompt but that tag (only worth splitting past min_shared)
+        if (n >= 2 and n - 1 >= min_shared and ids[n - 1] == c.think_open and ids[n - 2] == c.assistant and n - 1 > @max(at, out[0])) out[1] = @intCast(n - 1);
         return out;
     }
 
@@ -389,6 +567,11 @@ pub const Target = struct {
 
     /// The taps of the prompt's last rows (the ring's, up to `ring rows`) in order, for `taps` after a prefill.
     fn promptTaps(t: *const Target, s: *Slot, n: u32) void {
+        if (s.kv.taps == null) {
+            s.after_prompt = true;
+            s.ptaps_rows = 0;
+            return;
+        }
         const c = t.env.c;
         const w = tapWidth(c);
         s.after_prompt = true;
@@ -461,15 +644,85 @@ pub const Target = struct {
             try s.hist.appendSlice(t.a, g.tokens);
             s.high = @max(s.high, s.hist.items.len);
         }
+        const had_cert = blk: {
+            if (total >= 1 and total <= pipelines.sioq.max_cert_rows) if (t.env.p.sioq) |*nx| {
+                if (t.env.model.top.fp4_w != null and c.vocab <= pipelines.sioq.max_cert_vocab and pipelines.sioq.certAdaptiveOk(nx)) {
+                    const no_cert = if (std.c.getenv("DSV41_NO_CERT_HEAD")) |v| v[0] != '0' else false;
+                    const env_ok = !no_cert and (if (std.c.getenv("TF_DSV41_CERT_HEAD")) |v| v[0] != '0' else true);
+                    if (env_ok) {
+                        var all_greedy = true;
+                        for (group) |g| if (g.sampling) |smp| if (smp.temperature > 0) {
+                            all_greedy = false;
+                        };
+                        if (all_greedy) break :blk true;
+                    }
+                }
+            };
+            break :blk false;
+        };
         t.launch(group, if (rec) |*r| r else null) catch |e| return t.fail(e);
+        const cert_used: bool = if (had_cert) pipelines.sioq.certOk(&t.env.p.sioq.?) else false;
+        const topk_cand_used: bool = blk_tku: {
+            if (!cert_used and total >= 1 and total <= pipelines.sioq.max_cert_rows) {
+                if (t.env.p.sioq) |*nx| {
+                    if (nx.use_gpu_topk_sample and c.hidden % 32 == 0 and c.vocab % 32 == 0 and std.c.getenv("TF_DSV41_DUMP_LOGITS") == null) {
+                        var ok = true;
+                        for (group) |sg| {
+                            if (sg.sampling) |smp| {
+                                if (smp.temperature > 0 and (smp.top_k == 0 or smp.top_k > 64)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (ok) break :blk_tku true;
+                    }
+                }
+            }
+            break :blk_tku false;
+        };
         const lg = t.b.logitsOf(c, total);
         var r0: usize = 0;
         for (group, choices) |g, out| {
             const s = &t.slots[g.slot];
             const n = g.tokens.len;
-            const keyed = if (g.sampling) |smp| smp.temperature > 0 and n > 1 else false;
-            if (keyed) try picks.keyed(lg[r0 * V ..][0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
-                for (0..n) |r| out[r] = try pick.choose(t, lg[(r0 + r) * V ..][0..V], g.draws[r], g.sampling);
+            if (cert_used) {
+                const nx = &t.env.p.sioq.?;
+                for (0..n) |r| out[r] = pipelines.sioq.certChoice(nx, r0 + r);
+            } else if (topk_cand_used) {
+                // R79.2: Direct-UMA exact top-K candidates extracted on GPU (~0.02 ms CPU vs 1.85 ms Thread.spawn + 8.27M copy!).
+                const nx = &t.env.p.sioq.?;
+                const is_sampled = if (g.sampling) |smp| smp.temperature > 0 else false;
+                for (0..n) |r| {
+                    const cnt = pipelines.sioq.sampleCandCount(nx, r0 + r);
+                    if (cnt > 0) {
+                        if (!is_sampled) {
+                            out[r] = pipelines.sioq.sampleCandIds(nx, r0 + r, 1)[0];
+                        } else {
+                            const vals_f32 = pipelines.sioq.sampleCandVals(nx, r0 + r, cnt);
+                            const ids_u32 = pipelines.sioq.sampleCandIds(nx, r0 + r, cnt);
+                            var v64: [pipelines.sioq.sample_cand_stride]f64 = undefined;
+                            var id64: [pipelines.sioq.sample_cand_stride]u64 = undefined;
+                            for (0..cnt) |ci| {
+                                v64[ci] = vals_f32[ci];
+                                id64[ci] = ids_u32[ci];
+                            }
+                            var stack_buf: [8192]u8 = undefined;
+                            var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+                            out[r] = @intCast(try lanes.sampling.choose(fba.allocator(), v64[0..cnt], id64[0..cnt], g.draws[r], g.sampling.?));
+                        }
+                    } else {
+                        out[r] = try pick.choose(t, lg[(r0 + r) * V ..][0..V], g.draws[r], g.sampling);
+                    }
+                }
+            } else {
+                const keyed = if (g.sampling) |smp| smp.temperature > 0 and n > 1 else false;
+                if (keyed) try picks.keyed(lg[r0 * V ..][0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
+                    for (0..n) |r| {
+                        dumpLogitsIfEnv(lg[(r0 + r) * V ..][0..V]);
+                        out[r] = try pick.choose(t, lg[(r0 + r) * V ..][0..V], g.draws[r], g.sampling);
+                    }
+                }
             }
             s.base = g.start;
             s.rows = @intCast(n);

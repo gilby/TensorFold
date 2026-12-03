@@ -51,6 +51,14 @@ fn runs(c: *const Config, slot: *const kv.Slot, len: u64, out: *[4 * 64]Run) []R
             n += 1;
         }
     }
+    if (slot.dfly_sel) |b| {
+        out[n] = .{ .buf = b, .off = 0, .len = b.length() };
+        n += 1;
+    }
+    if (slot.dfly_hfn) |b| {
+        out[n] = .{ .buf = b, .off = 0, .len = b.length() };
+        n += 1;
+    }
     return out[0..n];
 }
 

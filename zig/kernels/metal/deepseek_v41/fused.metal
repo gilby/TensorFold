@@ -98,6 +98,76 @@ struct TfFHcArgs {
   if (TF_CTL == 4 && L == 8) COMB[r * 16 + 16] = 1.0f;
 }
 
+// Round-23: High-occupancy 32-split float4/bfloat4 hcmix_part (800 simdgroups = 10/core on M5 Ultra, 100% row-count invariant!).
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_f_hcmix_part32(
+    const device bfloat* X [[buffer(0)]], const device float* FN [[buffer(1)]], device float* P [[buffer(2)]],
+    constant TfFHcArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = tg.x, sg = tg.y, r = tg.z;
+  const uint dim4 = a.dim >> 2u;
+  const device bfloat4* x4 = (const device bfloat4*)(X + ulong(r) * a.dim);
+  const uint step4 = 32u * 32u;
+  float v = 0.0f;
+  if (m < TF_F_MIX) {
+    const device float4* fn4 = (const device float4*)(FN + ulong(m) * a.dim);
+    for (uint i4 = sg * 32u + lane; i4 < dim4; i4 += step4) {
+      const float4 fv = fn4[i4];
+      const float4 xv = float4(x4[i4]);
+      v = fma(fv.x, xv.x, v);
+      v = fma(fv.y, xv.y, v);
+      v = fma(fv.z, xv.z, v);
+      v = fma(fv.w, xv.w, v);
+    }
+  } else {
+    for (uint i4 = sg * 32u + lane; i4 < dim4; i4 += step4) {
+      const float4 xv = float4(x4[i4]);
+      v = fma(xv.x, xv.x, v);
+      v = fma(xv.y, xv.y, v);
+      v = fma(xv.z, xv.z, v);
+      v = fma(xv.w, xv.w, v);
+    }
+  }
+  v = tf_f_tree(v);
+  if (lane == 0) P[(ulong(r) * (TF_F_MIX + 1u) + m) * 32u + sg] = v;
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_f_hcmix_fin32(
+    const device float* P [[buffer(0)]], const device float* SCALE [[buffer(1)]], const device float* BASE [[buffer(2)]],
+    device float* PRE [[buffer(3)]], device float* POST [[buffer(4)]], device float* COMB [[buffer(5)]],
+    constant TfFHcArgs& a [[buffer(6)]], uint r [[threadgroup_position_in_grid]], ushort L [[thread_index_in_simdgroup]]) {
+  if (r >= a.rows) return;
+  const device float* p = P + ulong(r) * (TF_F_MIX + 1u) * 32u;
+  const float tot = tf_f_tree(p[TF_F_MIX * 32u + L]);
+  const float inv = precise::rsqrt(tot / float(a.dim) + a.eps);
+  const uint m = min(uint(L), TF_F_MIX - 1u);
+  float dot = 0.0f;
+  for (uint k = 0; k < 32u; ++k) dot += p[m * 32u + k];
+  const float mix = dot * inv;
+  if (L < 4) PRE[r * 4 + L] = precise::divide(1.0f, 1.0f + precise::exp(-(mix * SCALE[0] + BASE[L]))) + a.hc_eps;
+  else if (L < 8) POST[r * 4 + L - 4] = a.alpha * precise::divide(1.0f, 1.0f + precise::exp(-(mix * SCALE[1] + BASE[L])));
+  const ushort q = (L >= 8 && L < 24) ? L - 8 : 0;
+  const ushort rj = 8 + (q & ~ushort(3)), ck = 8 + (q & 3);
+  float c = mix * SCALE[2] + BASE[8 + q];
+  {
+    const float c0 = simd_shuffle(c, rj), c1 = simd_shuffle(c, ushort(rj + 1));
+    const float c2 = simd_shuffle(c, ushort(rj + 2)), c3 = simd_shuffle(c, ushort(rj + 3));
+    const float mx = max(max(c0, c1), max(c2, c3));
+    const float ex = precise::exp(c - mx);
+    float s = 0.0f;
+    for (ushort k = 0; k < 4; ++k) s += simd_shuffle(ex, ushort(rj + k));
+    c = precise::divide(ex, s) + a.hc_eps;
+  }
+  for (uint it = 0; it < a.iters; ++it) {
+    if (it > 0) {
+      const float s = ((simd_shuffle(c, rj) + simd_shuffle(c, ushort(rj + 1))) + simd_shuffle(c, ushort(rj + 2))) + simd_shuffle(c, ushort(rj + 3));
+      c = precise::divide(c, s + a.hc_eps);
+    }
+    const float s = ((simd_shuffle(c, ck) + simd_shuffle(c, ushort(ck + 4))) + simd_shuffle(c, ushort(ck + 8))) + simd_shuffle(c, ushort(ck + 12));
+    c = precise::divide(c, s + a.hc_eps);
+  }
+  if (L >= 8 && L < 24) COMB[r * 16 + q] = c;
+}
+
 // glue_tmp's act_quant helpers, the same expressions.
 inline float tf_f_pow2(int e) { return as_type<float>(uint(e + 127) << 23); }
 

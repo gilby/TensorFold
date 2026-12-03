@@ -2,7 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const max_rows = 64; // the widest row-graph bucket (TF_DSV41_GRAPH_ROWS_MAX)
+pub const max_rows = 384; // the widest row-graph bucket (TF_DSV41_GRAPH_ROWS_MAX; R79.1 lifted 192 -> 384 for c=64 x block=5)
 pub const slot_rows = 16; // a slot's window at most (MAX_ROWS)
 pub const wide = [_]u32{ 24, 32, 48, 64 }; // the shared buckets calib.py times on several slots
 

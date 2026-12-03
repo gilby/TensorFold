@@ -28,6 +28,9 @@ pub fn append(e: anytype, list: *std.ArrayList(mtl.Buffer)) !void {
     try list.appendSlice(e.gpa, e.w.buffers.items);
     try list.appendSlice(e.gpa, e.arena.buffers.items);
     if (e.vision) |v| try list.appendSlice(e.gpa, &v.buffers());
+    if (@hasField(@TypeOf(e.*), "k")) {
+        if (e.k.wide) |*wp| if (wp.sioq) |*nx| try nx.appendBuffers(e.gpa, list);
+    }
 }
 
 fn skipped(err: anyerror) void {

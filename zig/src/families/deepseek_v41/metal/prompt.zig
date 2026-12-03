@@ -33,8 +33,10 @@ pub const Tail = pb.Tail;
 pub const Scratch = ps.Scratch;
 
 pub const Opts = struct {
-    /// rows a chunk carries (encoder and decoder passes alike)
+    /// rows an encoder pass carries (`PF_PASS_SIZE`, e.g. 16384 for 4x fewer MoE DRAM passes!)
     chunk: u32 = 4096,
+    /// attention/dense micro-slab rows inside an encoder pass (<= 4096 keeps L2/SLC warm!)
+    slab: u32 = 4096,
     /// the cone's kept rows: the last layer's outputs the head and drafting read (at least the ring's spare rows + 1)
     kept: u32 = 128,
     /// logits rows and DSpark tap rows at the prompt's end
@@ -114,9 +116,9 @@ pub const Prompt = struct {
         const d = try check(c);
         if (o.chunk == 0 or o.head_rows == 0 or o.head_rows > keptOf(c, o) or o.taps_rows > c.window) return error.BadRows;
         if (c.layers > 64) return error.TooManyLayers;
-        var s = try Scratch.init(device, c, o.chunk, o.ix_rows, limit);
+        var s = try Scratch.initSlab(device, c, o.chunk, o.slab, o.ix_rows, limit);
         errdefer s.deinit();
-        var b = try Bufs.init(device, c, o.chunk, o.head_rows, o.taps_rows);
+        var b = try Bufs.initSlab(device, c, o.chunk, o.slab, o.head_rows, o.taps_rows);
         errdefer b.deinit();
         const ix = try std.heap.page_allocator.alloc(i64, 3 * @as(usize, o.chunk) * c.engram_layers.len * c.hashCols());
         return .{ .o = o, .d = d, .s = s, .b = b, .ix = ix };
@@ -174,6 +176,9 @@ pub const Prompt = struct {
             defer pool.pop();
             const te = now();
             const filled = p.prof.prep_ns;
+            const stamp_enc = (b - a == p.o.chunk and late == null);
+            if (stamp_enc) env.queue.roundBegin("prompt_enc_chunk");
+            defer if (stamp_enc) env.queue.roundEnd();
             var ch = try p.encoderChunk(env, slot, tail, a, b, cur, late);
             p.prof.enc_ns += (now() - te) - (p.prof.prep_ns - filled);
             var ahead: anyerror!void = {};
@@ -243,16 +248,19 @@ pub const Prompt = struct {
     fn encoderPass(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *const Tail, ch: *Chunk, a: u32, b: u32, late: ?Late) !void {
         const c = env.c;
         const rows = b - a;
-        const x = p.px(env, slot, a, b);
+        var x = p.px(env, slot, a, b);
+        x.ch = ch;
         const bb = &p.b;
         try g.embed(&env.p.glue, ch.e, env.model.top.embed, bb.ids, bb.streams[0], bb.pres[0], rows, c.hidden, c.vocab);
         if (p.images) |im| im.merge(ch.e, bb.streams[0], a, b);
         var i: u32 = 0;
+        var prev_fused = false;
         while (i < p.d) : (i += 1) {
             const w = &env.model.layers[i];
             if (w.layer != i) return error.LayerOrder;
             const at = i % 2;
             if (std.mem.indexOfScalar(u32, c.engram_layers.items(), w.layer)) |li| {
+                prev_fused = false;
                 if (late) |l| {
                     if (l.m > 0 and li == firstEngram(c)) {
                         i = try p.runs(env, slot, ch, a, b, l, li, i);
@@ -263,7 +271,12 @@ pub const Prompt = struct {
                 }
                 try p.engram(&x, ch.e, w.engram orelse return error.EngramWeightsMissing, li, bb.streams[at], 0, rows);
             }
-            try pl.encode(&x, ch.e, w, p.io(at), .{ .k = a, .o = a });
+            // R80.1 (mega_mhc): fuse combpost + next layer's hc_mix + slab-0 prenorm when next layer is non-Engram!
+            const next_w: ?*const weights.Layer = if (i + 1 < p.d and std.mem.indexOfScalar(u32, c.engram_layers.items(), i + 1) == null)
+                &env.model.layers[i + 1]
+            else
+                null;
+            prev_fused = try pl.encodeEx(&x, ch.e, w, p.io(at), .{ .k = a, .o = a, .next_layer = next_w, .pre_fused = prev_fused });
         }
         const e = ch.e;
         try pl.publish(&x, e, &env.model.layers[p.d], p.io(p.d % 2));
@@ -319,9 +332,10 @@ pub const Prompt = struct {
         p.taps = @min(p.o.taps_rows, n - f);
         const st = p.keyStart(c, n, f, p.d);
         if (n - st > tail.cap or st < f) return error.TailShort;
+        const dec_step = @min(p.o.chunk, p.o.slab);
         var a = st;
-        while (a < n) : (a = @min(n, a + p.o.chunk)) {
-            try p.decoderChunk(env, slot, tail, a, @min(n, a + p.o.chunk));
+        while (a < n) : (a = @min(n, a + dec_step)) {
+            try p.decoderChunk(env, slot, tail, a, @min(n, a + dec_step));
         }
         tail.done = n;
     }
@@ -347,6 +361,9 @@ pub const Prompt = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = env.queue.commandBuffer();
+        const stamp_dec = (b >= 8192);
+        if (stamp_dec) env.queue.roundBegin("prompt_dec_cone");
+        defer if (stamp_dec) env.queue.roundEnd();
         const e = cb.compute(.serial);
         const done = p.decoderPass(env, slot, tail, e, a, b);
         e.end();
@@ -387,8 +404,8 @@ pub const Prompt = struct {
             if (std.mem.indexOfScalar(u32, c.dspark_targets.items(), L)) |t| {
                 // the tap of rows [n - taps, n) of this chunk, and the last row's into the slot (a one-row launch's)
                 const t0 = @max(ka, n - p.taps);
-                if (t0 < b) g.hcmean(&env.p.glue, e, x.at(bb.streams[at], t0, 8 * H), plus(bb.taps, (@as(usize, t0 - (n - p.taps)) * T + t) * H * 2), b - t0, H, T * H);
-                if (b == n) g.hcmean(&env.p.glue, e, x.at(bb.streams[at], n - 1, 8 * H), .{ .buf = slot.taps.?, .off = t * H * 2 }, 1, H, T * H);
+                if (p.taps > 0 and t0 < b) g.hcmean(&env.p.glue, e, x.at(bb.streams[at], t0, 8 * H), plus(bb.taps, (@as(usize, t0 - (n - p.taps)) * T + t) * H * 2), b - t0, H, T * H);
+                if (b == n) if (slot.taps) |st_taps| g.hcmean(&env.p.glue, e, x.at(bb.streams[at], n - 1, 8 * H), .{ .buf = st_taps, .off = t * H * 2 }, 1, H, T * H);
             }
             try pl.encode(&x, e, w, p.io(at), .{ .k = ka, .o = oa, .compress = false });
             p.keys[li] += b - ka;
@@ -402,9 +419,30 @@ pub const Prompt = struct {
                 const hr = plus(bb.hf, @as(usize, h0 - (n - p.head)) * H * 2);
                 const hn = plus(bb.hfn, @as(usize, h0 - (n - p.head)) * H * 2);
                 const lg = plus(bb.logits, @as(usize, h0 - (n - p.head)) * c.vocab * 4);
-                cl.hcpre(env.p, e, x.at(bb.streams[last], h0, 8 * H), x.at(bb.pres[last], h0, 16), hr, b - h0, H);
-                g.rmsnorm(&env.p.glue, e, hr, env.model.top.norm, hn, b - h0, H, c.eps);
-                try g.mv(&env.p.glue, e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
+                if (env.p.sioq != null and H >= 256 and H <= pipelines.fold.max_dim and H % 32 == 0) {
+                    const o_fold = pipelines.fold;
+                    const hn_o = cv(o_fold.Ref, hn);
+                    try o_fold.prenormNoH(&env.p.fold, e, cv(o_fold.Ref, x.at(bb.streams[last], h0, 8 * H)), cv(o_fold.Ref, x.at(bb.pres[last], h0, 16)), cv(o_fold.Ref, env.model.top.norm), hn_o, hn_o, hn_o, b - h0, H, c.eps);
+                } else {
+                    cl.hcpre(env.p, e, x.at(bb.streams[last], h0, 8 * H), x.at(bb.pres[last], h0, 16), hr, b - h0, H);
+                    g.rmsnorm(&env.p.glue, e, hr, env.model.top.norm, hn, b - h0, H, c.eps);
+                }
+                if (env.p.sioq) |*nx| {
+                    if (nx.has_nax) {
+                        if (slot.dfly_hfn) |dh| {
+                            pipelines.sioq.encodeDfly2SaveHfn(nx, e, hn, dh, h0, b - h0, H);
+                        }
+                        if (b - h0 <= 64 and H % 32 == 0 and c.vocab % 32 == 0) {
+                            pipelines.sioq.encodeL0Bf16DecF32(nx, e, hn, env.model.top.head, lg, H, c.vocab, b - h0);
+                        } else {
+                            try g.mv(&env.p.glue, e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
+                        }
+                    } else {
+                        try g.mv(&env.p.glue, e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
+                    }
+                } else {
+                    try g.mv(&env.p.glue, e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
+                }
             }
         }
     }
@@ -420,7 +458,7 @@ pub const Prompt = struct {
     }
 
     fn px(p: *const Prompt, env: Env, slot: *const kv.Slot, a: u32, b: u32) pl.Px {
-        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop };
+        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .slab_a = a, .expert_loop = p.o.expert_loop };
     }
 
     fn io(p: *const Prompt, at: usize) pl.Io {
@@ -511,17 +549,37 @@ pub const Prompt = struct {
     }
 
     /// forward.zig's step (bf16 rows in, from act_quant), wkv on the prompt MMA, into chunk rows [r0, r0 + rows).
+    /// Streams in `p.s.slab`-row micro-slabs so `b.emb`/`b.ekv`/`b.gate` stay <= 4K rows at PF_PASS_SIZE=16K!
     fn engram(p: *const Prompt, x: *const pl.Px, e: mtl.ComputeEncoder, w: weights.Engram, li: usize, streams: Ref, r0: u32, rows: u32) !void {
         const ep = &x.p.engram;
         const b = &p.b;
-        const call = forward.engramCall(x.c, rows);
-        if (w.wkv.k != call.cols * eng.head or w.wkv.n != call.n) return error.BadEngramShape;
-        const st = plus(streams, @as(usize, r0) * 8 * x.c.hidden);
-        try eng.encodeAq(ep, e, cv(eng.Ref, plus(b.rows[li], @as(usize, r0) * w.wkv.k * 2)), cv(eng.Ref, b.emb), call);
-        const mma = pipelines.fp8_mma;
-        try mma.encode(&x.p.mma, e, cv(mma.Ref, b.emb), cv(mma.Ref, w.wkv.w), cv(mma.Ref, w.wkv.s), cv(mma.Ref, b.ekv), .{ .k = w.wkv.k, .n = w.wkv.n, .rows = rows, .out = .bf16 });
-        try eng.encodeGate(ep, e, cv(eng.Ref, st), cv(eng.Ref, b.ekv), cv(eng.Ref, w.q), cv(eng.Ref, w.k), cv(eng.Ref, plus(b.mask, r0)), cv(eng.Ref, b.gate), call);
-        try eng.encodeAdd(ep, e, cv(eng.Ref, st), cv(eng.Ref, b.ekv), cv(eng.Ref, b.gate), cv(eng.Ref, st), call);
+        const slab = p.s.slab;
+        var off: u32 = 0;
+        while (off < rows) : (off += slab) {
+            const sub = @min(slab, rows - off);
+            const cur_r0 = r0 + off;
+            const call = forward.engramCall(x.c, sub);
+            if (w.wkv.k != call.cols * eng.head or w.wkv.n != call.n) return error.BadEngramShape;
+            const st = plus(streams, @as(usize, cur_r0) * 8 * x.c.hidden);
+            if (x.p.sioq != null and x.p.sioq.?.has_nax) {
+                const nx = &x.p.sioq.?;
+                if (nx.prefill_a8 and w.wkv.w_i8 != null and sub >= 128 and w.wkv.k % 32 == 0 and w.wkv.n % 32 == 0) {
+                    const q_bytes = std.mem.alignForward(usize, @as(usize, slab) * w.wkv.k, 256);
+                    const q_ref = b.emb;
+                    const s_ref = plus(b.emb, q_bytes);
+                    pipelines.sioq.encodeL0A8Quant(nx, e, plus(b.rows[li], @as(usize, cur_r0) * w.wkv.k * 2), q_ref, s_ref, w.wkv.k, sub, .{});
+                    pipelines.sioq.encodeL0Fp8A8Prompt(nx, e, q_ref, s_ref, w.wkv.w_i8.?, w.wkv.s, b.ekv, w.wkv.k, w.wkv.n, sub, false, .{});
+                } else {
+                    pipelines.sioq.encodeL0Fp8Blk32Prompt(nx, e, plus(b.rows[li], @as(usize, cur_r0) * w.wkv.k * 2), w.wkv.w, w.wkv.s, b.ekv, w.wkv.k, w.wkv.n, sub, false, .{});
+                }
+            } else {
+                try eng.encodeAq(ep, e, cv(eng.Ref, plus(b.rows[li], @as(usize, cur_r0) * w.wkv.k * 2)), cv(eng.Ref, b.emb), call);
+                const mma = pipelines.fp8_mma;
+                try mma.encode(&x.p.mma, e, cv(mma.Ref, b.emb), cv(mma.Ref, w.wkv.w), cv(mma.Ref, w.wkv.s), cv(mma.Ref, b.ekv), .{ .k = w.wkv.k, .n = w.wkv.n, .rows = sub, .out = .bf16 });
+            }
+            try eng.encodeGate(ep, e, cv(eng.Ref, st), cv(eng.Ref, b.ekv), cv(eng.Ref, w.q), cv(eng.Ref, w.k), cv(eng.Ref, plus(b.mask, cur_r0)), cv(eng.Ref, b.gate), call);
+            try eng.encodeAdd(ep, e, cv(eng.Ref, st), cv(eng.Ref, b.ekv), cv(eng.Ref, b.gate), cv(eng.Ref, st), call);
+        }
     }
 };
 

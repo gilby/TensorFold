@@ -30,6 +30,8 @@ pub const Pipelines = struct {
     bf16: mtl.Pipeline,
     /// [Kind][tier][out f32, bf16]
     whole: [kinds][whole_tiers.len][2]mtl.Pipeline,
+    /// R28.3: fused `wq_b` + `q_rope` epilogue for R = 1..5 (`bf16` out).
+    wf_rope: [5]mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.dsv41.fp8_rows);
@@ -47,6 +49,9 @@ pub const Pipelines = struct {
         inline for (.{ 'a', 'b', 'c', 'd', 'e', 'f' }, 0..) |sp, i| inline for (whole_tiers, 0..) |t, j| inline for (.{ Out.f32, Out.bf16 }, 0..) |o, k| {
             p.whole[i][j][k] = try mtl.Pipeline.init(device, lib, wholeName(sp, t, o), false);
         };
+        inline for (.{ 1, 2, 3, 4, 5 }, 0..) |rt, i| {
+            p.wf_rope[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_dsv41_fp8_wf_rope_r{d}_bf16", .{rt}), false);
+        }
         return p;
     }
 
@@ -56,6 +61,7 @@ pub const Pipelines = struct {
         p.f32.deinit();
         p.bf16.deinit();
         for (p.whole) |sp| for (sp) |t| for (t) |x| x.deinit();
+        for (p.wf_rope) |x| x.deinit();
     }
 };
 
@@ -114,9 +120,9 @@ pub fn encode(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref
 }
 
 /// Launches of one call shape in grid y: the byte strides from one launch's x, weight, scale and output to the next.
-pub const Batch = struct { n: u32 = 1, xs: i64 = 0, ws: i64 = 0, ss: i64 = 0, ys: i64 = 0 };
+pub const Batch = struct { n: u32 = 1, xs: i64 = 0, ws: i64 = 0, ss: i64 = 0, ys: i64 = 0, x_row_stride: u32 = 0, y_row_stride: u32 = 0 };
 
-const WholeArgs = extern struct { K: u32, N: u32, R: u32, groups: u32, tiles: u32, blocks: u32, xs: i64, ws: i64, ss: i64, ys: i64 };
+const WholeArgs = extern struct { K: u32, N: u32, R: u32, groups: u32, tiles: u32, blocks: u32, xs: i64, ws: i64, ss: i64, ys: i64, xrs: u32 = 0, yrs: u32 = 0 };
 
 /// A one-launch block by split and columns; e and f decode each word where it is used and read X 8 bytes at a time.
 pub const Kind = enum(u3) {
@@ -149,11 +155,30 @@ pub fn kindOf(c: Call) Kind {
     return kindFor(c, 1);
 }
 
-/// K in whole 1024s and 2048 or more columns a batch: e at 1-5 rows, d above; else f at 2-6 rows and b otherwise.
+/// K in whole 1024s and 2048 or more columns a batch: e at 1-5 rows, d above; else f at 1-6 rows (lean + hoisted scale) and b otherwise.
 fn kindFor(c: Call, launches: u32) Kind {
     if (c.split == 1) return .a;
     if (c.k % 1024 == 0 and c.n * launches >= 2048) return if (c.rows <= 5) .e else .d;
-    return if (c.rows >= 2 and c.rows <= 6) .f else .b;
+    return if (c.rows <= 6) .f else .b;
+}
+
+const RopeArgs = extern struct { K: u32, N: u32, R: u32, groups: u32, tiles: u32, blocks: u32, head_dim: u32, positions: u32 };
+
+/// R28.3: Fused `wq_b` (`CL=4, NB=1` lean FP8) + inline `q_rope` epilogue for `rows = 1..5`, `bf16` out (0-ULP!).
+pub fn encodeWholeRope(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref, y: Ref, pos: Ref, table: Ref, k: u32, n: u32, rows: u32, head_dim: u32, positions: u32) !void {
+    if (rows == 0 or rows > 5 or k == 0 or k % 32 != 0 or n == 0 or n % 32 != 0 or head_dim < 64 or head_dim % 4 != 0) return error.BadFp8Shape;
+    const tiles = tilesOf(k, 4);
+    if (tiles > max_tiles) return error.BadFp8Shape;
+    const args = RopeArgs{ .K = k, .N = n, .R = rows, .groups = k / 32, .tiles = tiles, .blocks = n / 4, .head_dim = head_dim, .positions = positions };
+    e.setPipeline(p.wf_rope[rows - 1]);
+    e.setBuffer(x.buf, x.off, 0);
+    e.setBuffer(w.buf, w.off, 1);
+    e.setBuffer(s.buf, s.off, 2);
+    e.setBuffer(y.buf, y.off, 3);
+    e.setBuffer(pos.buf, pos.off, 4);
+    e.setBuffer(table.buf, table.off, 5);
+    e.setValue(args, 6);
+    e.dispatchGroups(mtl.Size.of(args.blocks, 1, 1), mtl.Size.of(32 * tiles, 1, 1));
 }
 
 /// `encode`'s two launches as one: a group of `tiles` simdgroups a column block, the same bits, no scratch.
@@ -166,7 +191,7 @@ pub fn encodeWholeAs(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref,
     try check(c);
     const tiles = tilesOf(c.k, kind.split());
     if (b.n == 0 or tiles > max_tiles or c.n % kind.columns() != 0) return error.BadFp8Shape;
-    const args = WholeArgs{ .K = c.k, .N = c.n, .R = c.rows, .groups = c.k / 32, .tiles = tiles, .blocks = c.n / kind.columns(), .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys };
+    const args = WholeArgs{ .K = c.k, .N = c.n, .R = c.rows, .groups = c.k / 32, .tiles = tiles, .blocks = c.n / kind.columns(), .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys, .xrs = b.x_row_stride, .yrs = b.y_row_stride };
     e.setPipeline(p.whole[@backingInt(kind)][wholeTier(c.rows)][@backingInt(c.out)]);
     e.setBuffer(x.buf, x.off, 0);
     e.setBuffer(w.buf, w.off, 1);

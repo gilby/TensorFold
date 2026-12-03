@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const host = @import("dsv41");
 const weights = @import("weights.zig");
 const dspark = @import("dspark.zig");
+const dfly2 = @import("dfly2.zig");
 const prompt = @import("prompt.zig");
 const target_ = @import("target.zig");
 const pass_ = @import("pass.zig");
@@ -25,6 +26,7 @@ pub const Parts = struct {
     top: *const weights.Top,
     /// the drafter's weights (null: serial windows, no drafts)
     dspark: ?*const dspark.Weights,
+    dfly: ?*const dfly2.Weights = null,
     owner: ?Owner = null,
     /// the weights' residency owner the target's buffers join (null: none join)
     resident: ?*mtl.resident.Resident = null,
@@ -48,6 +50,8 @@ pub const Options = struct {
     steps: bool = false,
     /// --decode-share (serve_lanes.Model.decode_share)
     decode_share: ?f64 = null,
+    /// engine default decode share (serve_lanes.Model.default_decode_share)
+    default_decode_share: ?f64 = null,
     /// greedy windows' next passes queued behind them (the lanes' speculative pass, on unless TF_DSV41_SPEC_DRAFT=0)
     early: bool = true,
     /// drafts on the GPU over the whole vocabulary (TF_DSV41_MARKOV_GPU, on by default at boot)
@@ -71,8 +75,11 @@ pub const Metal = struct {
     opt: Options,
     t: *target_.Target,
     dp: ?*dspark.Pass = null,
-    /// the idle ticker's target: the weights' residency set (the target's buffers joined it), on a queue of its own
+    dfp: ?*dfly2.Pass = null,
+    /// the idle ticker's target: the weights' residency set (the target's buffers joined it) plus drafter sets, on a queue of its own
     warm: ?mtl.keepalive.Target = null,
+    warm_sets: [16]mtl.ResidencySet = undefined,
+    warm_sets_n: usize = 0,
     ad: pass_.Pass = undefined,
     early: ?*early_.Early = null,
     rp: ?*round_prof.RoundProf = null,
@@ -83,8 +90,20 @@ pub const Metal = struct {
     pub fn open(a: Allocator, parts: Parts, opt: Options) !*Metal {
         const m = try a.create(Metal);
         errdefer a.destroy(m);
-        m.* = .{ .a = a, .parts = parts, .opt = opt, .t = undefined };
-        m.t = try target_.Target.init(a, parts.env, .{ .slots = opt.slots, .limit = opt.limit, .prompt = opt.prompt, .cache_bytes = opt.cache_bytes, .resident = parts.resident, .pool = opt.pool });
+        const want_dspark = opt.drafts and parts.dfly == null and parts.dspark != null;
+        var opt_eff = opt;
+        if (!want_dspark) {
+            if (opt_eff.prompt.kept == 128) opt_eff.prompt.kept = 17;
+            if (opt_eff.prompt.taps_rows == pipelines.attn.window) opt_eff.prompt.taps_rows = 0;
+        }
+        if (parts.env.p.sioq != null and opt_eff.prompt.ix_rows == 64) {
+            opt_eff.prompt.ix_rows = 256;
+        }
+        if (std.c.getenv("TF_DSV41_PREFILL_FULL")) |v| {
+            if (v[0] == '1') opt_eff.prompt.full = true;
+        }
+        m.* = .{ .a = a, .parts = parts, .opt = opt_eff, .t = undefined };
+        m.t = try target_.Target.init(a, parts.env, .{ .slots = opt_eff.slots, .limit = opt_eff.limit, .prompt = opt_eff.prompt, .cache_bytes = opt_eff.cache_bytes, .resident = parts.resident, .pool = opt_eff.pool, .dfly = parts.dfly != null, .dspark_taps = want_dspark });
         errdefer m.t.deinit();
         if (opt.round_prof) {
             // a diagnostic: without memory for it the server runs unprofiled
@@ -93,15 +112,21 @@ pub const Metal = struct {
         }
         errdefer if (m.rp) |p| p.deinit();
         const e = parts.env;
-        if (opt.drafts) if (parts.dspark) |w| {
-            m.dp = try dspark.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, .{ .slots = opt.slots, .candidates = @min(candidates, e.c.vocab), .gpu_chain = opt.gpu_chain, .narrow = opt.narrow });
-            errdefer m.dp.?.deinit();
-            m.ad = .{ .x = m.dp.?, .t = m.t };
-            if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
-            m.ad.early = m.early;
-            m.t.behind = m.ad.behind();
-            m.dp.?.prof = m.rp;
-        };
+        if (opt.drafts) {
+            if (parts.dfly) |dw| {
+                m.dfp = try dfly2.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, dw, m.t);
+                m.dfp.?.prof = m.rp;
+            } else if (parts.dspark) |w| {
+                m.dp = try dspark.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, .{ .slots = opt.slots, .candidates = @min(candidates, e.c.vocab), .gpu_chain = opt.gpu_chain, .narrow = opt.narrow });
+                errdefer m.dp.?.deinit();
+                m.ad = .{ .x = m.dp.?, .t = m.t };
+                if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
+                m.ad.early = m.early;
+                m.t.behind = m.ad.behind();
+                m.dp.?.prof = m.rp;
+            }
+        }
+        errdefer if (m.dfp) |p| p.deinit();
         try m.holdWarm();
         return m;
     }
@@ -110,6 +135,24 @@ pub const Metal = struct {
     fn holdWarm(m: *Metal) !void {
         const r = m.parts.resident orelse return;
         var t = r.target();
+        // Include drafter residency sets alongside the target weights' sets so idle ticks keep them wired too (P2-03).
+        var n: usize = 0;
+        for (t.sets) |s| {
+            if (n < m.warm_sets.len) {
+                m.warm_sets[n] = s;
+                n += 1;
+            }
+        }
+        if (m.dp) |dp| if (dp.resident) |s| if (n < m.warm_sets.len) {
+            m.warm_sets[n] = s;
+            n += 1;
+        };
+        if (m.dfp) |dfp| if (dfp.resident) |s| if (n < m.warm_sets.len) {
+            m.warm_sets[n] = s;
+            n += 1;
+        };
+        m.warm_sets_n = n;
+        t.sets = m.warm_sets[0..m.warm_sets_n];
         // a plain queue of its own: the ticker's thread never commits on the family's queue mid-round
         t.queue = try m.parts.env.device.queue();
         m.warm = t;
@@ -131,22 +174,26 @@ pub const Metal = struct {
             .limit = m.opt.limit,
             .world = 1,
             .prefill_step = m.opt.prompt.chunk,
-            .forward_rows = pipelines.max_rows,
+            .forward_rows = @min(pipelines.max_rows, host.costs.max_rows),
             .shape = dshape,
             .target = targetFn,
             .pass = passFn,
             .draft_kv = if (m.dp) |d| .{ .bytes = d.rings.len * d.rings[0].length(), .dtype = .bf16, .scope = .rank } else null,
             .calibrate = calibrate,
-            .spec_default = m.early != null,
+            .spec_default = m.early != null or (m.dfp != null and m.opt.early),
+            .skip_default = m.dp != null,
+            .lookup_default = m.opt.drafts and m.parts.env.p.sioq != null,
+            .plain_streams_default = if (m.parts.env.p.sioq) |*nx| (if (nx.dec_nax_min > 0) @as(usize, 0) else @as(usize, 10)) else @as(usize, 10),
             .memory = .{ .ctx = m, .read = memory },
             .health = .{ .ctx = m, .read = healthy },
             .keepalive = m.keepalive(),
             .close = close,
-            // a cost table measured on this machine (TF_DSV41_CALIB or TF_DSV41_CALIB_FILE), else the defaults
+            // a cost table measured on this machine (TF_DSV41_CALIB or TF_DSV41_CALIB_FILE), else auto-calibrated ("zig") on real drafted checkpoints
             .calib_id = m.opt.identity,
-            .calib = knobs(),
+            .calib = m.knobs(),
             .steps = m.opt.steps,
             .decode_share = m.opt.decode_share,
+            .default_decode_share = m.opt.default_decode_share,
         };
     }
 
@@ -177,12 +224,12 @@ pub const Metal = struct {
         return .{ .block = c.dspark_block, .noise = c.dspark_noise_token, .window = c.window, .rank = c.dspark_markov_rank, .hidden = c.hidden, .candidates = @min(candidates, c.vocab) };
     }
 
-    /// TF_DSV41_CALIB and its neighbours; unset or blank keeps TF_DSV41_CALIB_FILE when set, else defaults.
-    fn knobs() host.calib_env.Knobs {
+    /// TF_DSV41_CALIB and its neighbours; unset or blank keeps TF_DSV41_CALIB_FILE when set, else "zig" on real drafted checkpoints (so measured verify costs replace 42/117 ms defaults).
+    fn knobs(m: *const Metal) host.calib_env.Knobs {
         var k = host.calib_env.Knobs.fromEnv();
         const no_mode = std.mem.trim(u8, k.mode orelse "", " \t\r\n").len == 0;
         const no_file = std.mem.trim(u8, k.file orelse "", " \t\r\n").len == 0;
-        if (no_mode and no_file) k.mode = "default";
+        if (no_mode and no_file) k.mode = if (m.opt.drafts and m.opt.identity != 0) "zig" else "default";
         return k;
     }
 
@@ -196,6 +243,7 @@ pub const Metal = struct {
 
     fn passFn(ctx: *anyopaque) ?iface.Pass {
         const m = self(ctx);
+        if (m.dfp) |p| return p.pass();
         return if (m.dp != null) m.ad.pass() else null;
     }
 
@@ -205,7 +253,7 @@ pub const Metal = struct {
 
     /// `calibrate`, with what the measurement did written to `report` (the tests bound it).
     pub fn calibrateReport(m: *Metal, a: Allocator, io: std.Io, dir: []const u8, k: host.calib_env.Knobs, want: host.calib_env.Shape, report: ?*calib.Report) !host.calib_lanes.Boot {
-        return calib.run(a, io, dir, k, want, .{ .t = m.t, .ad = if (m.dp != null) &m.ad else null, .slots = m.opt.slots, .limit = m.opt.limit, .vocab = m.parts.env.c.vocab, .shape = m.dsparkShape(), .report = report });
+        return calib.run(a, io, dir, k, want, .{ .t = m.t, .ad = if (m.dp != null) &m.ad else null, .pass = if (m.dfp) |p| p.pass() else null, .slots = m.opt.slots, .limit = m.opt.limit, .vocab = m.parts.env.c.vocab, .shape = m.dsparkShape(), .report = report });
     }
 
     /// The device's allocated bytes now (the weights, slots, prompt buffers and kept-state host copies aside).
@@ -228,6 +276,7 @@ pub const Metal = struct {
         }
         m.t.behind = null;
         if (m.warm) |w| w.queue.deinit();
+        if (m.dfp) |p| p.deinit();
         if (m.dp) |p| p.deinit();
         if (m.rp) |p| p.log();
         m.t.deinit();

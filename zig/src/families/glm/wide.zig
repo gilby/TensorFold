@@ -3,10 +3,11 @@ const std = @import("std");
 const mtl = @import("metal");
 const sources = @import("kernel_sources");
 const affine = @import("affine.zig");
-const affine_mm = @import("../../core/affine_mm.zig");
+pub const affine_mm = @import("../../core/affine_mm.zig");
 const kernels = @import("kernels.zig");
 const fp8 = @import("fp8.zig");
 pub const tfq3 = @import("tfq3.zig");
+pub const sioq = @import("sioq.zig");
 pub const gather = @import("gather.zig");
 const Affine = affine.Affine;
 const Ref = affine.Ref;
@@ -25,6 +26,8 @@ pub const PickDims = extern struct { k: i32, n: i32, group: i32, slots: i32, rep
 pub const Pipes = struct {
     rows: [nw]mtl.Pipeline, // dense, strided, by head
     rows_wide: [nw]mtl.Pipeline, // 4+ rows: eights and a four first, a kernel apart so 1-3 rows keep their registers
+    dense_glu: [nw]mtl.Pipeline, // multi-row dense SwiGLU (shared expert gate+up read once across rows)
+    dense_glu_wide: [nw]mtl.Pipeline,
     ids: [nw]mtl.Pipeline, // a slot through its expert
     glu_ids: [nw]mtl.Pipeline, // gate and up through it, SwiGLU'd
     sorted: [nw]mtl.Pipeline, // an expert's sorted pairs (prompt chunks)
@@ -46,6 +49,7 @@ pub const Pipes = struct {
     mm6: affine_mm.Pipes,
     zeros: mtl.Buffer, // expert ids all 0: a dense GLU through the by-ids kernel (the shared expert)
     tfq3: ?tfq3.Pipes = null,
+    sioq: ?sioq.Pipes = null,
     hash: u64, // every source compiled here
     mm_bm: u32, // affine_mm dense row-tile height: 32 pre-M5 (TF_GLM_M3_FAST), 64 on M5
 
@@ -54,6 +58,8 @@ pub const Pipes = struct {
             &p.gather,
             &p.rows,
             &p.rows_wide,
+            &p.dense_glu,
+            &p.dense_glu_wide,
             &p.ids,
             &p.glu_ids,
             &p.sorted,
@@ -71,6 +77,7 @@ pub const Pipes = struct {
         p.kda_pre.deinit();
         p.zeros.deinit();
         if (p.tfq3) |*t| t.deinit();
+        if (p.sioq) |*nx| nx.deinit();
         inline for (.{ p.mm8, p.mm2, p.mm5, p.mm6 }) |set| for (set) |x| x.deinit();
     }
 };
@@ -119,7 +126,7 @@ pub const gather_source = sources.core_row_projection ++ glue_math ++ sources.gl
 
 /// The pipelines built so far: a failed compile releases them all.
 const Made = struct {
-    list: [nw * 11 + 7 + fp8.names.len + 4 * affine_mm.names.len]mtl.Pipeline = undefined, // 11 a width, then f8
+    list: [nw * 13 + 7 + fp8.names.len + 4 * affine_mm.names.len]mtl.Pipeline = undefined, // 13 a width, then f8
     n: usize = 0,
     released: usize = 0,
 
@@ -164,6 +171,8 @@ fn build(gpa: std.mem.Allocator, device: mtl.Device, kda: []const u8, made: *Mad
             const q = std.fmt.comptimePrint("_q{d}", .{b});
             p.rows[i] = try made.add(device, l, "glm_rows" ++ q);
             p.rows_wide[i] = try made.add(device, l, "glm_rows_wide" ++ q);
+            p.dense_glu[i] = try made.add(device, l, "glm_rows_dense_glu" ++ q);
+            p.dense_glu_wide[i] = try made.add(device, l, "glm_rows_dense_glu_wide" ++ q);
             p.ids[i] = try made.add(device, l, "glm_rows_ids" ++ q);
             p.glu_ids[i] = try made.add(device, l, "glm_rows_glu_ids" ++ q);
             p.sorted[i] = try made.add(device, l, "glm_rows_sorted" ++ q);
@@ -201,6 +210,7 @@ fn build(gpa: std.mem.Allocator, device: mtl.Device, kda: []const u8, made: *Mad
     p.zeros = try device.buffer(64 * 4, mtl.ResourceOptions.shared);
     @memset(p.zeros.slice(i32, 64), 0);
     p.tfq3 = null;
+    p.sioq = null;
     p.hash = h.final();
     return p;
 }
@@ -233,7 +243,7 @@ fn sBytes(n: u32, k: u32, q: Affine) usize {
     return affine.sBytes(n, k, q.width());
 }
 
-fn at(bits: u8) usize {
+pub fn at(bits: u8) usize {
     return std.mem.indexOfScalar(u8, &bit_widths, bits).?;
 }
 
@@ -253,7 +263,12 @@ pub fn dense(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, io: Io) void {
     if (p.tfq3) |*t| if (tfq3.dispatch.tryKdaIn(t, e, q, io.in, io.out, io.rows, io.ldx, io.ldo)) return;
     for (0..@as(usize, q.more) + 1) |i| {
         const r = q.run(i);
-        if (r.group == 512) tfq3.dispatch.dense(&p.tfq3.?, e, r.w, r.s, r.b, r.bits, io.in, io.out.at(@as(usize, r.row) * 2), r.n, q.k, io.rows, io.ldx, io.ldo, io.prompt, r.tfq3_ends) else launch(p, e, .{ r.w, r.s, r.b }, r.bits, .{ .k = @intCast(q.k), .n = @intCast(r.n), .group = r.group, .rows = @intCast(io.rows), .ldx = @intCast(io.ldx), .ldo = @intCast(io.ldo) }, io.in, io.out.at(@as(usize, r.row) * 2));
+        if (r.group == sioq.group_sentinel)
+            sioq.dispatch.denseEx(&p.sioq.?, e, r.w, r.s, r.b, r.bits, r.sioq_flags, r.sioq_rotated, r.sioq_rot_left, r.sioq_rot_right, io.in, io.out.at(@as(usize, r.row) * 2), r.n, q.k, io.rows, io.ldx, io.ldo, io.prompt)
+        else if (r.group == 512)
+            tfq3.dispatch.dense(&p.tfq3.?, e, r.w, r.s, r.b, r.bits, io.in, io.out.at(@as(usize, r.row) * 2), r.n, q.k, io.rows, io.ldx, io.ldo, io.prompt, r.tfq3_ends)
+        else
+            launch(p, e, .{ r.w, r.s, r.b }, r.bits, .{ .k = @intCast(q.k), .n = @intCast(r.n), .group = r.group, .rows = @intCast(io.rows), .ldx = @intCast(io.ldx), .ldo = @intCast(io.ldo) }, io.in, io.out.at(@as(usize, r.row) * 2));
     }
 }
 
@@ -261,6 +276,14 @@ pub fn dense(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, io: Io) void {
 pub fn perHead(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, heads: u32, io: Io, hsx: u32, hso: u32) void {
     const r = q.n / heads;
     launch(p, e, .{ q.w, q.s, q.b }, q.bits, .{ .k = @intCast(q.k), .n = @intCast(r), .group = q.group, .rows = @intCast(io.rows), .heads = @intCast(heads), .ldx = @intCast(io.ldx), .hsx = @intCast(hsx), .ldo = @intCast(io.ldo), .hso = @intCast(hso), .hsw = @intCast(r) }, io.in, io.out);
+}
+
+/// Unabsorb latent [rows, heads, kv_lora] -> values [rows, heads, v_dim] on kv_b's value half at non-4/64 width (e.g. 8/64).
+pub fn unabsorb(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, heads: u32, nope: u32, v_dim: u32, kv_lora: u32, att: Ref, vals: Ref, rows: u32) void {
+    const per = nope + v_dim;
+    const wb = @as(usize, nope) * kv_lora * q.bits / 8;
+    const sb = @as(usize, nope) * (kv_lora / q.group) * 2;
+    launch(p, e, .{ q.w.at(wb), q.s.at(sb), q.b.at(sb) }, q.bits, .{ .k = @intCast(kv_lora), .n = @intCast(v_dim), .group = q.group, .rows = @intCast(rows), .heads = @intCast(heads), .ldx = @intCast(heads * kv_lora), .hsx = @intCast(kv_lora), .ldo = @intCast(heads * v_dim), .hso = @intCast(v_dim), .hsw = @intCast(per) }, att, vals);
 }
 
 /// A chunk's x slices (`kx` apart) through q's heads into out [rows, heads, n / heads]: one affine_mm batch, else rows.
@@ -323,7 +346,7 @@ pub fn byIds(p: *const Pipes, e: mtl.ComputeEncoder, m: Picks, x: Ref, ids: Ref,
     e.dispatchGroups(mtl.Size.of((m.w.n + 7) / 8, slots, 1), mtl.Size.of(64, 1, 1));
 }
 
-/// x through [gate; up] (one width, `n` rows each) SwiGLU'd into out: the by-ids GLU, every id 0 (glm_swiglu's bits).
+/// x through [gate; up] (one width, `n` rows each) SwiGLU'd into out: multi-row weight reuse (0-ULP match to byIds).
 pub fn glu(p: *const Pipes, e: mtl.ComputeEncoder, gu: Affine, n: u32, x: Ref, out: Ref, rows: u32, lim: f32) void {
     std.debug.assert(gu.more == 0 and gu.n == 2 * n and rows <= 64);
     if (gu.group == 512) return tfq3.dispatch.denseGlu(&p.tfq3.?, e, gu.w, gu.s, gu.b, gu.bits, x, out, n, gu.k, rows, lim);
@@ -333,7 +356,15 @@ pub fn glu(p: *const Pipes, e: mtl.ComputeEncoder, gu: Affine, n: u32, x: Ref, o
     up.w = gu.w.at(wBytes(n, gu.k, gu));
     up.s = gu.s.at(sBytes(n, gu.k, gu));
     up.b = gu.b.at(sBytes(n, gu.k, gu));
-    byIds(p, e, .{ .w = gate, .up = up, .experts = 1, .repeat = 1, .lim = lim }, x, .{ .buf = p.zeros }, out, rows);
+    if (gu.fp8) {
+        return byIds(p, e, .{ .w = gate, .up = up, .experts = 1, .repeat = 1, .lim = lim }, x, .{ .buf = p.zeros }, out, rows);
+    }
+    const wi = at(gate.bits);
+    e.setPipeline(if (rows >= 4) p.dense_glu_wide[wi] else p.dense_glu[wi]);
+    bind(e, 0, .{ x, gate.w, gate.s, gate.b });
+    e.setValue(pickDims(.{ .w = gate, .up = up, .experts = 1, .repeat = 1, .lim = lim }, rows, n), 4);
+    bind(e, 5, .{ out, up.w, up.s, up.b });
+    e.dispatchGroups(mtl.Size.of((n + 3) / 4, 1, 1), mtl.Size.of(64, 1, 1));
 }
 
 /// A MoE block's routed experts and shared expert (`sh`: [gate; up] one run, then down), all g64, the shared at 8 bits.
@@ -429,6 +460,49 @@ pub fn moe(
     }
 }
 
+/// Whether `m`'s routed down and 8-bit shared down can share one launch (`moeDown`, e.g. mixed SIOQ gate/up + Q8G64 down).
+pub fn moeDownOne(m: Moe) bool {
+    if (m.sh_down.fp8 or m.down.fp8) return false;
+    return m.down.more == 0 and m.down.group == 64 and m.sh_down.more == 0 and m.sh_down.group == 64 and m.sh_down.bits == 8;
+}
+
+/// Fused routed `down` (by pick at rows==1, by unique expert at rows>=2) + 8-bit shared `sh_down` in ONE launch.
+pub fn moeDown(
+    p: *const Pipes,
+    e: mtl.ComputeEncoder,
+    m: Moe,
+    experts: u32,
+    topk: u32,
+    io: MoeIo,
+    rows: u32,
+    u: ?Unique,
+) void {
+    std.debug.assert(rows <= max_members);
+    const slots = rows * topk;
+    const by_expert = u != null and rows >= 2;
+    const pipe = if (by_expert) p.moe_u[at(m.down.bits)] else p.moe[at(m.down.bits)];
+    e.setPipeline(pipe);
+    bind(e, 0, .{ io.act, m.down.w, m.down.s, m.down.b });
+    e.setValue(PickDims{
+        .k = @intCast(m.down.k),
+        .n = @intCast(m.down.n),
+        .group = 64,
+        .slots = @intCast(slots),
+        .repeat = 1,
+        .experts = @intCast(experts),
+        .ldo = @intCast(m.down.n),
+        .lim = 0,
+    }, 4);
+    if (by_expert) {
+        const q = u.?;
+        bind(e, 5, .{ io.ye, q.ids, m.down.w, m.down.s, m.down.b, io.acts, m.sh_down.w, m.sh_down.s, m.sh_down.b, io.ys, q.members, q.count });
+        e.dispatchGroups(mtl.Size.of((m.down.n + 3) / 4, slots + 1, 1), mtl.Size.of(32 * rows, 1, 1));
+    } else {
+        bind(e, 5, .{ io.ye, io.ids, m.down.w, m.down.s, m.down.b, io.acts, m.sh_down.w, m.sh_down.s, m.sh_down.b, io.ys });
+        e.dispatchGroups(mtl.Size.of((m.down.n + 7) / 8, slots + rows, 1), mtl.Size.of(64, 1, 1));
+    }
+}
+
 /// `moe`'s buffers: x rows, the picks' expert ids, act and acts (gate|up out), ye and ys (down out).
 pub const MoeIo = struct { x: Ref, ids: Ref, act: Ref, acts: Ref, ye: Ref, ys: Ref };
 
@@ -469,7 +543,20 @@ pub fn denseMm(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, io: Io, sums: 
     var summed = false;
     for (0..@as(usize, q.more) + 1) |i| {
         const r = q.run(i);
-        const one: Affine = .{ .w = r.w, .s = r.s, .b = r.b, .n = r.n, .k = q.k, .bits = r.bits, .group = r.group, .tfq3_ends = r.tfq3_ends };
+        const one: Affine = .{
+            .w = r.w,
+            .s = r.s,
+            .b = r.b,
+            .n = r.n,
+            .k = q.k,
+            .bits = r.bits,
+            .group = r.group,
+            .tfq3_ends = r.tfq3_ends,
+            .sioq_rot_left = r.sioq_rot_left,
+            .sioq_rot_right = r.sioq_rot_right,
+            .sioq_flags = r.sioq_flags,
+            .sioq_rotated = r.sioq_rotated,
+        };
         var part = io;
         part.out = io.out.at(@as(usize, r.row) * 2);
         part.prompt = true; // only the prompt pass (prompt.zig) runs denseMm

@@ -16,13 +16,16 @@ pub const Settings = struct {
     mode: Mode = .cost,
     cap: usize = 5,
     skip: bool = true,
+    skip_cooldown: bool = false, // prose cooldown: after 6 zero-depth misses, skip running DSpark for 7 rounds (`catchUp` ingests taps)
     joint: u2 = 1,
     fair: f64 = joint.fair,
     host_ms: f64 = joint.host_ms,
-    max_rows: u64 = 64,
+    max_rows: u64 = 384,
     code_accept: bool = false, // TF_DSV41_CODE_ACCEPT: expand high-acceptance short-context chains
     context_bucket: u64 = 2048, // TF_DSV41_GRAPH_BUCKET; short contexts only use its linear buckets
     plain_streams: usize = 0, // TF_DSV41_DRAFT_PLAIN_STREAMS: a round with this many active streams or more decodes plain; 0 = off
+    online_costs: bool = false, // R70.2 (TF_DSV41_ONLINE_COSTS): EMA-adapt verify cost curve from live round timings
+    slope_scale: f64 = 1.0, // R70.2 (TF_DSV41_DRAFT_SLOPE_SCALE): scale marginal per-row verify slope vs base verify[0]
 };
 
 /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
@@ -91,6 +94,8 @@ pub const Slot = struct {
     rows: usize = 0,
     keep: usize = 0,
     ms: ?f64 = null, // a tree round's modelled ms
+    zero_streak: u32 = 0,
+    cooldown: u8 = 0,
 
     fn use(st: *Slot, conf: []const f64) void {
         st.used_len = @min(conf.len, slot_rows);
@@ -113,13 +118,62 @@ pub const Depth = struct {
     expanded_rows: u64 = 0,
     forward_rows: u64 = 16, // Lanes.model supplies the real forward cap, not the allocator's graph limit
 
-    const costs_rows = 64;
+    const costs_rows = 96;
 
     /// `costs` is copied; `block` is the DSpark block (the calibration's positions).
     pub fn init(gpa: Allocator, costs: Costs, block: usize, set: Settings) !Depth {
         var cal = try calib.Calibration.init(gpa, block);
         errdefer cal.deinit(gpa);
-        return .{ .gpa = gpa, .set = set, .costs = try costs.clone(gpa), .cal = cal, .stats = .{ .positions = block } };
+        var cloned = try costs.clone(gpa);
+        errdefer cloned.deinit(gpa);
+        if (set.slope_scale != 1.0 and cloned.verify.len > 1) {
+            const base = cloned.verify[0];
+            for (cloned.verify[1..]) |*v| {
+                v.* = base + @max(0.0, v.* - base) * set.slope_scale;
+            }
+        }
+        return .{ .gpa = gpa, .set = set, .costs = cloned, .cal = cal, .stats = .{ .positions = block } };
+    }
+
+    /// R70.2: Smoothly adapt the verify cost curve from observed single-node wall timings.
+    pub fn observeVerifyMs(d: *Depth, rows: usize, windows: usize, wall_ms: f64) void {
+        if (!d.set.online_costs or rows == 0 or rows > d.costs.verify.len) return;
+        if (!std.math.isFinite(wall_ms) or wall_ms <= 0.5 or wall_ms >= 2000.0) return;
+        const r = rows - 1;
+        const win_overhead = d.costs.slot * @as(f64, @floatFromInt(windows -| 1));
+        const obs = @max(1.0, wall_ms - win_overhead);
+        const alpha: f64 = 0.12;
+        const delta = alpha * (obs - d.costs.verify[r]);
+        const r_f: f64 = @floatFromInt(r);
+        for (d.costs.verify, 0..) |*v, i| {
+            const dist = @as(f64, @floatFromInt(i)) - r_f;
+            const w = @exp(-0.5 * (dist * dist) / 64.0);
+            v.* = @max(1.0, v.* + delta * w);
+        }
+        // P1-08: Propagate monotonicity away from `r` in the direction of `delta` with a tiny positive
+        // slope floor so spikes never lock in a permanent zero-slope high-water plateau.
+        const min_slope: f64 = 0.05;
+        if (delta < 0.0) {
+            var i: usize = r;
+            while (i > 0) : (i -= 1) {
+                const cap = @max(1.0, d.costs.verify[i] - min_slope);
+                if (d.costs.verify[i - 1] > cap) d.costs.verify[i - 1] = cap;
+            }
+            for (r + 1..d.costs.verify.len) |j| {
+                const floor = d.costs.verify[j - 1] + min_slope;
+                if (d.costs.verify[j] < floor) d.costs.verify[j] = floor;
+            }
+        } else {
+            for (r + 1..d.costs.verify.len) |j| {
+                const floor = d.costs.verify[j - 1] + min_slope;
+                if (d.costs.verify[j] < floor) d.costs.verify[j] = floor;
+            }
+            var i: usize = r;
+            while (i > 0) : (i -= 1) {
+                const cap = @max(1.0, d.costs.verify[i] - min_slope);
+                if (d.costs.verify[i - 1] > cap) d.costs.verify[i - 1] = cap;
+            }
+        }
     }
 
     pub fn deinit(d: *Depth) void {
@@ -154,6 +208,16 @@ pub const Depth = struct {
         return if (d.set.skip and alone and first != null) 0 else 1;
     }
 
+    /// Returns true when a lone slot is in prose skip-cooldown (`DSpark` pass skipped; `catchUp` ingests taps on probe).
+    pub fn stepCooldown(d: *Depth, slot: u32) bool {
+        if (!d.set.skip or !d.set.skip_cooldown or d.set.mode != .cost) return false;
+        if (slot >= d.slots.items.len) return false;
+        const st = &(d.slots.items[slot] orelse return false);
+        if (st.cooldown == 0) return false;
+        st.cooldown -= 1;
+        return true;
+    }
+
     /// Drafts to verify of `conf` (1 .. min(most, len, cap); 0 .. when alone with zero depth on and `first` known).
     pub fn choose(d: *Depth, slot: u32, conf: []const f64, most: usize, alone: bool, first: ?u32) !usize {
         const top = @min(@min(most, conf.len), d.set.cap);
@@ -175,6 +239,10 @@ pub const Depth = struct {
             k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
             st.q1 = qs[0];
             if (k == 0) st.first = .{ .token = first.?, .p = conf[0] };
+        }
+        if (k > 0) {
+            st.zero_streak = 0;
+            st.cooldown = 0;
         }
         st.use(conf[0..k]);
         st.drafted = true;
@@ -243,7 +311,7 @@ pub const Depth = struct {
         for (ks) |k| baseline_rows += 1 + k;
         const bucket: u64 = blk: {
             // These are rowtab.BUCKETS. Never enlarge the existing graph or turn one forward into two.
-            for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |r| {
+            for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 80, 96 }) |r| {
                 if (r >= baseline_rows and r <= d.forward_rows) break :blk r;
             }
             return;
@@ -296,7 +364,9 @@ pub const Depth = struct {
             st.ms = null;
             for (a.conf[0..t.*], qb[0..t.*], 0..) |p, *q, j| q.* = d.cal.q(j, p);
             st.q1 = if (t.* > 0) qb[0] else null;
-            s.* = .{ .qs = qb[0..t.*], .least = if (t.* == 0 or (two and d.set.skip and a.first != null)) 0 else 1, .top = t.* };
+            // R33.2: Allow per-seat k=0 skipping whenever d.set.skip is enabled (not only joint==2),
+            // so joint.allocate uses the calibrated V_R table to avoid forcing verify rows on low-p seats!
+            s.* = .{ .qs = qb[0..t.*], .least = if (t.* == 0 or (d.set.skip and a.first != null)) 0 else 1, .top = t.* };
         }
         const r = d.jointRate(asks.len + other_windows);
         if (two) {
@@ -317,7 +387,10 @@ pub const Depth = struct {
             const st = try d.state(a.slot);
             st.use(a.conf[0..k]);
             st.drafted = t > 0;
-            if (k == 0 and t > 0) {
+            if (k > 0) {
+                st.zero_streak = 0;
+                st.cooldown = 0;
+            } else if (t > 0) {
                 st.first = .{ .token = a.first.?, .p = a.conf[0] };
                 zero += 1;
             }
@@ -349,6 +422,9 @@ pub const Depth = struct {
         if (out.k == 0) {
             st.first = .{ .token = first.?, .p = conf[0] };
             out.lens = @splat(0);
+        } else {
+            st.zero_streak = 0;
+            st.cooldown = 0;
         }
         if (out.lens[0] + out.lens[1] + out.lens[2] > 0) st.ms = p.ms + d.costs.draft;
         st.use(conf[0..out.k]);
@@ -371,6 +447,10 @@ pub const Depth = struct {
             d.stats.rounds += 1;
             if (st.first == null) d.stats.add(st.q1, used.len, keep, if (used.len > 0) keep > 1 else null);
         }
+        if ((tokens orelse keep) > 1) {
+            st.zero_streak = 0;
+            st.cooldown = 0;
+        }
         var ms = d.costs.windowMs(@intCast(rows)) + (if (st.drafted) d.costs.draft else 0.0);
         if (st.ms) |m| ms = m;
         st.rounds.push(.{ .tokens = got, .ms = ms });
@@ -389,6 +469,15 @@ pub const Depth = struct {
         st.first = null;
         if (st.rows != 1 or st.keep != 1) return;
         const kept = token == f.token;
+        if (kept) {
+            st.zero_streak = 0;
+            st.cooldown = 0;
+        } else {
+            st.zero_streak += 1;
+            if (d.set.skip and d.set.skip_cooldown and d.set.mode == .cost and st.zero_streak >= 6) {
+                st.cooldown = 7;
+            }
+        }
         d.cal.record(&.{f.p}, if (kept) 2 else 1);
         d.stats.zero += 1;
         d.stats.add(st.q1, 0, 1, kept);
@@ -446,5 +535,28 @@ test "high acceptance fills paid padding and preserves cold, prose, context and 
             try std.testing.expectEqualSlices(usize, &.{ 4, 3, 3, 3 }, &ks);
             try std.testing.expectEqual(@as(u64, 0), d.expanded_rounds);
         }
+    }
+}
+
+test "observeVerifyMs propagates monotonicity bidirectionally and ignores rows > verify.len" {
+    const gpa = std.testing.allocator;
+    var verify: [64]f64 = undefined;
+    for (&verify, 0..) |*v, i| v.* = 20.0 + 1.0 * @as(f64, @floatFromInt(i));
+    var d = try Depth.init(gpa, .{ .verify = &verify, .draft = 4.0 }, 5, .{ .online_costs = true });
+    defer d.deinit();
+
+    // Out-of-range rows > verify.len must not alias onto verify[63]
+    const before63 = d.costs.verify[63];
+    d.observeVerifyMs(96, 1, 500.0);
+    try std.testing.expectEqual(before63, d.costs.verify[63]);
+
+    // Spike at row 4 raises curve, then downward observations at row 48 pull it back down without permanent lock-in
+    d.observeVerifyMs(4, 1, 200.0);
+    const spiked0 = d.costs.verify[0];
+    try std.testing.expect(spiked0 > 30.0);
+    for (0..30) |_| d.observeVerifyMs(48, 1, 25.0);
+    try std.testing.expect(d.costs.verify[0] < spiked0 - 5.0);
+    for (1..d.costs.verify.len) |i| {
+        try std.testing.expect(d.costs.verify[i] >= d.costs.verify[i - 1]);
     }
 }

@@ -72,6 +72,7 @@ pub const Kernels = struct {
     rms: mtl.Pipeline,
     layer_norm: mtl.Pipeline,
     absorb: mtl.Pipeline,
+    absorb_q8: mtl.Pipeline,
     unabsorb: mtl.Pipeline,
     scale: mtl.Pipeline,
     mla_norms: mtl.Pipeline, // an MLA layer's latent key norm, indexer key norm and indexer weights in one launch
@@ -115,8 +116,10 @@ pub const Kernels = struct {
     sparse_split: mtl.Pipeline, // decode rows' sparse MLA over key blocks on the tensor units
     sparse_combine: mtl.Pipeline, // and the blocks combined in order
     absorb_nax: mtl.Pipeline, // and its absorb (glm_absorb_nax.metal)
+    absorb_nax_q8: mtl.Pipeline,
     sparse_nax_tp: mtl.Pipeline, // TP2: both over one Mac's 32 heads
     absorb_nax_tp: mtl.Pipeline,
+    absorb_nax_tp_q8: mtl.Pipeline,
     mm_bf16: affine_mm.Pipes, // prompt chunks' 4-bit g64 matmuls on the tensor units (core/affine_mm.zig): dense, gathers
     mm_groups: mm_groups.Pipes, // the routed gathers walked in column groups (mm_groups.zig): mm_bf16's bits
     mm_f32: affine_mm.Pipes, // and with fp32 out: expert parallel by rows' down partials
@@ -157,6 +160,16 @@ pub const Kernels = struct {
         t.hash ^= std.hash.Wyhash.hash(0, src);
         w.tfq3 = t;
         k.source_hash ^= t.hash;
+    }
+
+    /// SIOQ v5 pipelines, compiled with MTLMathModeSafe + SIOQ_TM specialization only when a .sioq pack is loaded.
+    pub fn enableSioq(k: *Kernels, gpa: std.mem.Allocator, device: mtl.Device) !void {
+        try k.widen(gpa, device);
+        const w = &k.wide.?;
+        if (w.sioq != null) return;
+        const nx = try wide.sioq.Pipes.init(device);
+        w.sioq = nx;
+        k.source_hash ^= nx.hash;
     }
 
     /// Main's KDA pipeline, unless `check.kdaQ8` names a TFQ3 layer's q8 parts or window (8-bit/64 gates).
@@ -215,7 +228,8 @@ const generated = [_]struct { key: []const u8, field: []const u8 }{
 const glue = [_]struct { name: [:0]const u8, field: []const u8 }{
     .{ .name = "glm_cast_f32", .field = "cast_f32" },           .{ .name = "glm_rms", .field = "rms" },
     .{ .name = "glm_layer_norm", .field = "layer_norm" },       .{ .name = "glm_absorb", .field = "absorb" },
-    .{ .name = "glm_unabsorb", .field = "unabsorb" },           .{ .name = "glm_scale", .field = "scale" },
+    .{ .name = "glm_absorb_q8", .field = "absorb_q8" },         .{ .name = "glm_unabsorb", .field = "unabsorb" },
+    .{ .name = "glm_scale", .field = "scale" },
     .{ .name = "glm_pool", .field = "pool" },                   .{ .name = "glm_stream_mean", .field = "stream_mean" },
     .{ .name = "glm_tap_mean_ring", .field = "tap_mean_ring" }, .{ .name = "glm_add", .field = "add" },
     .{ .name = "glm_swiglu", .field = "swiglu" },               .{ .name = "glm_argmax", .field = "argmax" },
@@ -374,7 +388,8 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     jobs[generated.len + 10] = .{ .device = device, .source = sparse_src, .names = &.{ "glm_sparse_nax", "glm_sparse_split", "glm_sparse_combine" }, .out = &sparse_out };
     const absorb_src = try frags.source(device, gpa, sources.glm_absorb_nax);
     defer gpa.free(absorb_src);
-    jobs[generated.len + 11] = .{ .device = device, .source = absorb_src, .names = &.{"glm_absorb_nax"}, .out = @as(*[1]mtl.Pipeline, &k.absorb_nax) };
+    var absorb_out: [2]mtl.Pipeline = undefined;
+    jobs[generated.len + 11] = .{ .device = device, .source = absorb_src, .names = &.{ "glm_absorb_nax", "glm_absorb_nax_q8" }, .out = &absorb_out };
     const hc_src = try hc.source(gpa, hc_shape);
     defer gpa.free(hc_src);
     jobs[generated.len + 12] = .{ .device = device, .source = hc_src, .names = &hc.names, .out = &k.hc_core };
@@ -388,7 +403,8 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     defer gpa.free(absorb_tp_raw);
     const absorb_tp_src = try frags.source(device, gpa, absorb_tp_raw);
     defer gpa.free(absorb_tp_src);
-    jobs[generated.len + 14] = .{ .device = device, .source = absorb_tp_src, .names = &.{"glm_absorb_nax"}, .out = @as(*[1]mtl.Pipeline, &k.absorb_nax_tp) };
+    var absorb_tp_out: [2]mtl.Pipeline = undefined;
+    jobs[generated.len + 14] = .{ .device = device, .source = absorb_tp_src, .names = &.{ "glm_absorb_nax", "glm_absorb_nax_q8" }, .out = &absorb_tp_out };
     const index_raw = try std.mem.concat(gpa, u8, &.{ m3_def, sources.glm_index_nax });
     defer gpa.free(index_raw);
     const index_src = try frags.source(device, gpa, index_raw);
@@ -508,6 +524,10 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     k.sparse_nax = sparse_out[0];
     k.sparse_split = sparse_out[1];
     k.sparse_combine = sparse_out[2];
+    k.absorb_nax = absorb_out[0];
+    k.absorb_nax_q8 = absorb_out[1];
+    k.absorb_nax_tp = absorb_tp_out[0];
+    k.absorb_nax_tp_q8 = absorb_tp_out[1];
     k.index_scores_nax = index_out[0];
     k.index_decode = index_out[1];
     k.select_mark = select_out[0];

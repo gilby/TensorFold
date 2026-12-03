@@ -47,8 +47,8 @@ pub const Rope = struct {
 /// The attention a layer runs: sliding window only, KV source + indexer, own indexer on a source's keys, or reuse.
 pub const Mode = enum { swa, full, reindex, reuse };
 
-/// How the checkpoint stores its weights: the EXL3 trellises or the release's own FP8 blocks and MXFP4 experts.
-pub const Format = enum { exl3, release_fp8 };
+/// How the checkpoint stores its weights: EXL3 trellises, the release's FP8+MXFP4, SIOQ v5 packs, TFQ5 v5, or FITQ v1.0.
+pub const Format = enum { exl3, release_fp8, sioq5, tfq5, fitq };
 
 pub const Config = struct {
     /// how the checkpoint stores its weights; the release's own format is admitted beside the EXL3 trellises
@@ -418,7 +418,23 @@ fn requireFormat(top: std.json.ObjectMap) !Format {
         return .exl3;
     }
     if (std.mem.eql(u8, method.string, "fp8")) return requireReleaseFp8(quant.object);
+    if (std.mem.eql(u8, method.string, "sioq5") or std.mem.eql(u8, method.string, "sioq")) return requireSioq5(quant.object);
+    if (std.mem.eql(u8, method.string, "tfq5")) return .tfq5;
+    if (std.mem.eql(u8, method.string, "fitq")) return .fitq;
     return error.UnsupportedCheckpoint;
+}
+
+/// Detect a multi-shard `.sioq` container in `dir` alongside `config.json`.
+pub fn hasSioqPack(dir: []const u8) bool {
+    return @import("sioq_format").hasContainer(dir);
+}
+
+fn requireSioq5(quant: std.json.ObjectMap) !Format {
+    if (quant.get("version")) |v| {
+        const ver = unsigned(u64, v) catch return error.UnsupportedCheckpoint;
+        if (ver != 5) return error.UnsupportedCheckpoint;
+    }
+    return .sioq5;
 }
 
 /// A full checkpoint: the storage format, then the release's metadata.
@@ -503,6 +519,18 @@ test "asset metadata preserves release checks, and the release's own config pars
     const changed = try std.mem.replaceOwned(u8, a, bytes, "5120", "5248");
     defer a.free(changed);
     try std.testing.expectError(error.UnsupportedArchitecture, Config.parseMetadata(a, changed));
+}
+
+test "SIOQ v5 quantization_config parses as Format.sioq5 and rejects other versions" {
+    const a = std.testing.allocator;
+    const base = @embedFile("fixtures/flash1017-config.json");
+    const sioq_json = try std.mem.replaceOwned(u8, a, base, "\"quant_method\": \"fp8\"", "\"quant_method\": \"sioq5\", \"version\": 5");
+    defer a.free(sioq_json);
+    const parsed = try Config.parse(a, sioq_json);
+    try std.testing.expectEqual(Format.sioq5, parsed.format);
+    const bad_ver = try std.mem.replaceOwned(u8, a, base, "\"quant_method\": \"fp8\"", "\"quant_method\": \"sioq5\", \"version\": 4");
+    defer a.free(bad_ver);
+    try std.testing.expectError(error.UnsupportedCheckpoint, Config.parse(a, bad_ver));
 }
 
 test {

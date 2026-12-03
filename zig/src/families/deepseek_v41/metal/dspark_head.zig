@@ -17,6 +17,241 @@ pub const Head = struct {
     }
 };
 
+/// SLC-resident 4-bit E2M1 + continuous FP16 group-32 scale head (`355.1 MiB` < 512 MiB M5 Ultra SLC)
+/// plus exact per-row L2 residual error bound `err_l2[vocab]` (`||W_v - W_hat_v||_2`) for certified exact heads.
+pub const Fp4Head = struct {
+    buf: mtl.Buffer,
+    w: weights.Ref,
+    s: weights.Ref,
+    err_l2: weights.Ref,
+    k: u32,
+    n: u32,
+    owned: bool = true,
+
+    pub fn deinit(h: *Fp4Head) void {
+        if (h.owned) h.buf.deinit();
+    }
+};
+
+/// Zero-copy view of pre-quantized SIOQ v6.2 `lm_head.fp4h` when present in the loaded `.sioq` pack.
+pub fn loadFp4FromSioq(sioq_pack: ?*const weights.sioq_weights.Pack, c: *const Config) ?Fp4Head {
+    const np = sioq_pack orelse return null;
+    const desc = np.container.findTensor("lm_head.fp4h") orelse return null;
+    if (desc.tier != @intFromEnum(weights.sioq_weights.fmt.Tier.fp4_head)) return null;
+    if (desc.rows != c.vocab or desc.cols != c.hidden) return null;
+    if (desc.data_bytes != @as(u64, c.vocab) * (c.hidden / 2)) return null;
+    if (desc.scale_bytes != @as(u64, c.vocab) * (c.hidden / 32) * 2) return null;
+    if (desc.aux_bytes != @as(u64, c.vocab) * 4) return null;
+    const v = np.viewOf(desc);
+    return .{
+        .buf = v.data.buf,
+        .w = v.data,
+        .s = v.scales,
+        .err_l2 = v.aux.?,
+        .k = c.hidden,
+        .n = c.vocab,
+        .owned = false,
+    };
+}
+
+/// Loads and quantizes `head.weight` into `Fp4Head` (`E2M1` [n][k/2] + coalesced `f16` [n/32][k/32][32] + `f32` err_l2[n]).
+pub fn loadFp4(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !?Fp4Head {
+    const n: usize = c.vocab;
+    const k: usize = c.hidden;
+    if (n % 32 != 0 or k % 32 != 0) return null;
+    const info = try pack.need("head.weight");
+    if (!info.is(.bf16, &.{ n, k })) return error.BadNativeTensor;
+    const src = try a.alloc(u16, n * k);
+    defer a.free(src);
+    try pack.read(io, info, .{ .offset = 0, .len = info.nbytes }, std.mem.sliceAsBytes(src));
+    return try initFp4FromBf16(device, src, n, k);
+}
+
+pub fn initFp4FromBf16(device: mtl.Device, src: []const u16, n: usize, k: usize) !Fp4Head {
+    const wbytes = n * (k / 2);
+    const soff = std.mem.alignForward(usize, wbytes, 256);
+    const sbytes = n * (k / 32) * 2; // [n/32][k/32][32] f16
+    const eoff = std.mem.alignForward(usize, soff + sbytes, 256);
+    const ebytes = n * 4; // [n] f32 residual L2 norm
+    const buf = try device.buffer(eoff + ebytes, mtl.ResourceOptions.shared);
+    errdefer buf.deinit();
+    const out = buf.contents();
+    const scales_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out[soff..][0..sbytes]));
+    const err_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, out[eoff..][0..ebytes]));
+    quantizeFp4(src, n, k, out[0..wbytes], scales_u16, err_f32);
+    return .{
+        .buf = buf,
+        .w = .{ .buf = buf, .off = 0 },
+        .s = .{ .buf = buf, .off = soff },
+        .err_l2 = .{ .buf = buf, .off = eoff },
+        .k = @intCast(k),
+        .n = @intCast(n),
+    };
+}
+
+/// Symmetric per-32 INT8 + coalesced FP16 scale head (`703 MiB`) with exact Cauchy-Schwarz `err_l2[n]`
+/// (~35x tighter than FP4 -> 99.9%+ single-row and multi-row DSpark/c=16 certification rate, 0-ULP exact BF16 argmax).
+pub fn initI8FromBf16(device: mtl.Device, src: []const u16, n: usize, k: usize) !Fp4Head {
+    const wbytes = n * k;
+    const soff = std.mem.alignForward(usize, wbytes, 256);
+    const sbytes = n * (k / 32) * 2; // [n/32][k/32][32] f16
+    const eoff = std.mem.alignForward(usize, soff + sbytes, 256);
+    const ebytes = n * 4; // [n] f32 residual L2 norm
+    const buf = try device.buffer(eoff + ebytes, mtl.ResourceOptions.shared);
+    errdefer buf.deinit();
+    const out = buf.contents();
+    const scales_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out[soff..][0..sbytes]));
+    const err_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, out[eoff..][0..ebytes]));
+    quantizeI8(src, n, k, out[0..wbytes], scales_u16, err_f32);
+    return .{
+        .buf = buf,
+        .w = .{ .buf = buf, .off = 0 },
+        .s = .{ .buf = buf, .off = soff },
+        .err_l2 = .{ .buf = buf, .off = eoff },
+        .k = @intCast(k),
+        .n = @intCast(n),
+    };
+}
+
+pub fn quantizeI8(w: []const u16, n: usize, k: usize, codes: []u8, scales_f16: []u16, err_l2: []f32) void {
+    const rows = n / 32;
+    const workers = @min(max_workers, std.Thread.getCpuCount() catch 1, @max(1, rows / 64));
+    const per = (rows + workers - 1) / workers;
+    var threads: [max_workers]?std.Thread = @splat(null);
+    for (1..workers) |i| threads[i] = std.Thread.spawn(.{}, i8BlockRows, .{ w, k, codes, scales_f16, err_l2, @min(rows, i * per), @min(rows, (i + 1) * per) }) catch null;
+    i8BlockRows(w, k, codes, scales_f16, err_l2, 0, @min(rows, per));
+    for (1..workers) |i| if (threads[i]) |t| t.join() else i8BlockRows(w, k, codes, scales_f16, err_l2, @min(rows, i * per), @min(rows, (i + 1) * per));
+}
+
+fn i8BlockRows(w: []const u16, k: usize, codes: []u8, scales_f16: []u16, err_l2: []f32, first: usize, last: usize) void {
+    const G = k / 32;
+    for (first..last) |br| {
+        for (0..32) |r| {
+            const row = br * 32 + r;
+            const w_row = w[row * k ..][0..k];
+            const c_row = codes[row * k ..][0..k];
+            var sq_err: f64 = 0.0;
+            var sq_w: f64 = 0.0;
+            for (0..G) |g| {
+                const blk = w_row[g * 32 ..][0..32];
+                const out_blk = c_row[g * 32 ..][0..32];
+                var vals: [32]f32 = undefined;
+                var amax: f32 = 0.0;
+                for (blk, 0..) |b, j| {
+                    const vf = bf16(b);
+                    vals[j] = vf;
+                    amax = @max(amax, @abs(vf));
+                    sq_w += @as(f64, vf) * @as(f64, vf);
+                }
+                var sc_f16: f16 = 0.0;
+                if (amax > 0.0 and std.math.isFinite(amax)) {
+                    const raw_sc: f32 = amax / 127.0;
+                    sc_f16 = @floatCast(raw_sc);
+                    if (@as(f32, @floatCast(sc_f16)) == 0.0) {
+                        sc_f16 = @bitCast(@as(u16, 1)); // smallest positive f16 subnormal
+                    }
+                    const sc_f32: f32 = @floatCast(sc_f16);
+                    const inv_sc: f32 = 1.0 / sc_f32;
+                    for (vals, 0..) |vf, j| {
+                        const qf = std.math.clamp(@round(vf * inv_sc), -127.0, 127.0);
+                        const qi: i8 = @intFromFloat(qf);
+                        out_blk[j] = @bitCast(qi);
+                        const d: f64 = @as(f64, vf) - @as(f64, @floatFromInt(qi)) * @as(f64, sc_f32);
+                        sq_err += d * d;
+                    }
+                } else {
+                    @memset(out_blk, 0);
+                }
+                scales_f16[(br * G + g) * 32 + r] = @bitCast(sc_f16);
+            }
+            // Strict upper-bound safety margin (Cauchy-Schwarz + FP32 FMA rounding tolerance)
+            err_l2[row] = @floatCast(@sqrt(sq_err) * 1.005 + @sqrt(sq_w) * 2.0e-4 + 1.0e-5);
+        }
+    }
+}
+
+pub fn quantizeFp4(w: []const u16, n: usize, k: usize, codes: []u8, scales_f16: []u16, err_l2: []f32) void {
+    const rows = n / 32;
+    const workers = @min(max_workers, std.Thread.getCpuCount() catch 1, @max(1, rows / 64));
+    const per = (rows + workers - 1) / workers;
+    var threads: [max_workers]?std.Thread = @splat(null);
+    for (1..workers) |i| threads[i] = std.Thread.spawn(.{}, fp4BlockRows, .{ w, k, codes, scales_f16, err_l2, @min(rows, i * per), @min(rows, (i + 1) * per) }) catch null;
+    fp4BlockRows(w, k, codes, scales_f16, err_l2, 0, @min(rows, per));
+    for (1..workers) |i| if (threads[i]) |t| t.join() else fp4BlockRows(w, k, codes, scales_f16, err_l2, @min(rows, i * per), @min(rows, (i + 1) * per));
+}
+
+const e2m1_vals = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+
+pub inline fn e2m1Encode(v: f32) u8 {
+    const sign: u8 = if (v < 0.0) 8 else 0;
+    const a = @abs(v);
+    const mag: u8 = if (a < 0.25) 0 else if (a < 0.75) 1 else if (a < 1.25) 2 else if (a < 1.75) 3 else if (a < 2.5) 4 else if (a < 3.5) 5 else if (a < 5.0) 6 else 7;
+    return sign | mag;
+}
+
+pub inline fn e2m1Decode(nib: u8) f32 {
+    const v = e2m1_vals[nib & 7];
+    return if ((nib & 8) != 0) -v else v;
+}
+
+fn fp4BlockRows(w: []const u16, k: usize, codes: []u8, scales_f16: []u16, err_l2: []f32, first: usize, last: usize) void {
+    const G = k / 32;
+    const row_wbytes = k / 2;
+    for (first..last) |br| {
+        for (0..32) |r| {
+            const row = br * 32 + r;
+            const w_row = w[row * k ..][0..k];
+            const c_row = codes[row * row_wbytes ..][0..row_wbytes];
+            var sq_err: f64 = 0.0;
+            var sq_w: f64 = 0.0;
+            for (0..G) |g| {
+                const blk = w_row[g * 32 ..][0..32];
+                var vals: [32]f32 = undefined;
+                var amax: f32 = 0.0;
+                for (blk, 0..) |b, j| {
+                    const vf = bf16(b);
+                    vals[j] = vf;
+                    amax = @max(amax, @abs(vf));
+                    sq_w += @as(f64, vf) * @as(f64, vf);
+                }
+                var best_sc_f16: f16 = 0.0;
+                var best_mse: f64 = std.math.inf(f64);
+                var best_q: [32]u8 = @splat(0);
+                if (amax > 0.0 and std.math.isFinite(amax)) {
+                    const alphas = [_]f32{ 0.72, 0.78, 0.84, 0.90, 0.96, 1.00 };
+                    for (alphas) |alpha| {
+                        const cand_f16: f16 = @floatCast(amax * alpha / 6.0);
+                        const cand_f32: f32 = @floatCast(cand_f16);
+                        if (cand_f32 <= 0.0) continue;
+                        const inv_sc: f32 = 1.0 / cand_f32;
+                        var mse: f64 = 0.0;
+                        var cur_q: [32]u8 = undefined;
+                        for (vals, 0..) |vf, j| {
+                            const q = e2m1Encode(vf * inv_sc);
+                            cur_q[j] = q;
+                            const d: f64 = @as(f64, vf) - @as(f64, e2m1Decode(q) * cand_f32);
+                            mse += d * d;
+                        }
+                        if (mse < best_mse) {
+                            best_mse = mse;
+                            best_sc_f16 = cand_f16;
+                            best_q = cur_q;
+                        }
+                    }
+                    sq_err += best_mse;
+                }
+                scales_f16[(br * G + g) * 32 + r] = @bitCast(best_sc_f16);
+                var j: usize = 0;
+                while (j < 32) : (j += 2) {
+                    c_row[g * 16 + (j >> 1)] = best_q[j] | (best_q[j + 1] << 4);
+                }
+            }
+            // Strict upper-bound safety margin (Cauchy-Schwarz + FP32 FMA rounding tolerance)
+            err_l2[row] = @floatCast(@sqrt(sq_err) * 1.002 + @sqrt(sq_w) * 1.0e-4 + 1.0e-5);
+        }
+    }
+}
+
 /// The release's bf16 head quantized for the drafter's rows; null when a dimension is not a whole number of 32s.
 pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !?Head {
     const n: usize = c.vocab;

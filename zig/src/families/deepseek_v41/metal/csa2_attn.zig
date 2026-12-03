@@ -28,6 +28,8 @@ const pf_names = [_][:0]const u8{ "tf_dsv41_attn_dec_pf_f32", "tf_dsv41_attn_dec
 pub const prefetch_rows = 64;
 const pre_names = [_][:0]const u8{ "tf_dsv41_attn_pre_f32", "tf_dsv41_attn_pre_bf16" };
 const seg_names = [_][:0]const u8{ "tf_dsv41_attn_dec_segs_bf16", "tf_dsv41_attn_dec_segs_pf_bf16" };
+const swa_names = [_][:0]const u8{ "tf_dsv41_attn_dec_swa_bf16", "tf_dsv41_attn_dec_swa_pf_bf16" };
+const seg_swa_names = [_][:0]const u8{ "tf_dsv41_attn_dec_segs_swa_bf16", "tf_dsv41_attn_dec_segs_swa_pf_bf16" };
 
 pub const Pipelines = struct {
     dec: [2]mtl.Pipeline,
@@ -35,6 +37,28 @@ pub const Pipelines = struct {
     pre: [2]mtl.Pipeline,
     /// bf16 decode rows of several slots (segs.zig's table): without and with the key prefetch
     segs: [2]mtl.Pipeline,
+    /// R51.1: 0-ULP 1-SG 0-TG-SRAM SWA-only decode attention (`ratio == 0`)
+    swa: [2]mtl.Pipeline,
+    segs_swa: [2]mtl.Pipeline,
+    /// R55.1: 0-ULP 2-SG short-context (`max_keys <= 128`, 64t, 2.56 KiB SRAM) & HS=2/4 key-sharing (`R >= 4`)
+    /// R59.3: 0-ULP 1-SG (`32t`, 0 B TG-SRAM, 0 barriers) compressed-KV decode attention!
+    dec_1sg: mtl.Pipeline,
+    segs_1sg: mtl.Pipeline,
+    dec_2sg: mtl.Pipeline,
+    segs_2sg: mtl.Pipeline,
+    dec_hs2: mtl.Pipeline,
+    segs_hs2: mtl.Pipeline,
+    dec_2sg_hs2: mtl.Pipeline,
+    segs_2sg_hs2: mtl.Pipeline,
+    swa_hs2: mtl.Pipeline,
+    segs_swa_hs2: mtl.Pipeline,
+    swa_hs4: mtl.Pipeline,
+    segs_swa_hs4: mtl.Pipeline,
+    use_swa_fast: bool,
+    use_1sg_fast: bool,
+    one_sg_max_keys: u32,
+    use_2sg_fast: bool,
+    hs2_min_rows: u32,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.dsv41.csa2_attn);
@@ -49,6 +73,37 @@ pub const Pipelines = struct {
         for (pf_names, 0..) |name, i| p.pf[i] = try mtl.Pipeline.init(device, lib, name, false);
         for (pre_names, 0..) |name, i| p.pre[i] = try mtl.Pipeline.init(device, lib, name, false);
         for (seg_names, 0..) |name, i| p.segs[i] = try mtl.Pipeline.init(device, lib, name, false);
+        for (swa_names, 0..) |name, i| p.swa[i] = try mtl.Pipeline.init(device, lib, name, false);
+        for (seg_swa_names, 0..) |name, i| p.segs_swa[i] = try mtl.Pipeline.init(device, lib, name, false);
+        p.dec_1sg = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_1sg_pf_bf16", false);
+        p.segs_1sg = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_segs_1sg_pf_bf16", false);
+        p.dec_2sg = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_2sg_pf_bf16", false);
+        p.segs_2sg = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_segs_2sg_pf_bf16", false);
+        p.dec_hs2 = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_hs2_pf_bf16", false);
+        p.segs_hs2 = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_segs_hs2_pf_bf16", false);
+        p.dec_2sg_hs2 = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_2sg_hs2_pf_bf16", false);
+        p.segs_2sg_hs2 = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_segs_2sg_hs2_pf_bf16", false);
+        p.swa_hs2 = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_swa_hs2_pf_bf16", false);
+        p.segs_swa_hs2 = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_segs_swa_hs2_pf_bf16", false);
+        p.swa_hs4 = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_swa_hs4_pf_bf16", false);
+        p.segs_swa_hs4 = try mtl.Pipeline.init(device, lib, "tf_dsv41_attn_dec_segs_swa_hs4_pf_bf16", false);
+        p.use_swa_fast = if (std.c.getenv("TF_DSV41_ATTN_SWA_FAST")) |v| v[0] != '0' else true;
+        p.use_1sg_fast = if (std.c.getenv("TF_DSV41_ATTN_1SG")) |v| v[0] != '0' else false;
+        p.one_sg_max_keys = blk_1sg: {
+            if (std.c.getenv("TF_DSV41_ATTN_1SG_MAX")) |raw| {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (std.fmt.parseInt(u32, s, 10)) |v| break :blk_1sg v else |_| {}
+            }
+            break :blk_1sg 128;
+        };
+        p.use_2sg_fast = if (std.c.getenv("TF_DSV41_ATTN_2SG")) |v| v[0] != '0' else true;
+        p.hs2_min_rows = blk_hs2: {
+            if (std.c.getenv("TF_DSV41_ATTN_HS2_MIN")) |raw| {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (std.fmt.parseInt(u32, s, 10)) |v| break :blk_hs2 v else |_| {}
+            }
+            break :blk_hs2 0;
+        };
         return p;
     }
 
@@ -57,6 +112,20 @@ pub const Pipelines = struct {
         for (p.pf) |x| x.deinit();
         for (p.pre) |x| x.deinit();
         for (p.segs) |x| x.deinit();
+        for (p.swa) |x| x.deinit();
+        for (p.segs_swa) |x| x.deinit();
+        p.dec_1sg.deinit();
+        p.segs_1sg.deinit();
+        p.dec_2sg.deinit();
+        p.segs_2sg.deinit();
+        p.dec_hs2.deinit();
+        p.segs_hs2.deinit();
+        p.dec_2sg_hs2.deinit();
+        p.segs_2sg_hs2.deinit();
+        p.swa_hs2.deinit();
+        p.segs_swa_hs2.deinit();
+        p.swa_hs4.deinit();
+        p.segs_swa_hs4.deinit();
     }
 };
 
@@ -91,6 +160,73 @@ pub fn encodeDecodeAs(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, c: Ca
     e.dispatchGroups(mtl.Size.of(c.rows, c.heads / heads_per_sg, 1), mtl.Size.of(32 * chunks, 1, 1));
 }
 
+/// R51.1 / R55.1: 0-ULP SWA-only single-SG decode attention (`ratio == 0` or `max_keys == 0`), with HS=2 key sharing at `R >= hs2_min_rows`.
+pub fn encodeDecodeSwa(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, c: Call) !void {
+    try check(c);
+    const prefetch = c.rows <= prefetch_rows;
+    if (p.use_swa_fast and c.out == .bf16) {
+        if (prefetch and p.hs2_min_rows > 0 and c.rows >= p.hs2_min_rows and c.heads % 2 == 0) {
+            e.setPipeline(p.swa_hs2);
+            bind(e, b, c);
+            e.dispatchGroups(mtl.Size.of(c.rows, c.heads / 2, 1), mtl.Size.of(32, 1, 1));
+            return;
+        }
+        e.setPipeline(p.swa[@intFromBool(prefetch)]);
+        bind(e, b, c);
+        e.dispatchGroups(mtl.Size.of(c.rows, c.heads / heads_per_sg, 1), mtl.Size.of(32, 1, 1));
+        return;
+    }
+    return encodeDecodeAs(p, e, b, c, prefetch);
+}
+
+/// R59.3: 0-ULP 1-SG (`32t`, 0 B TG-SRAM, 0 barriers) compressed-KV decode attention (used by DSpark stages & short/batched contexts).
+pub fn encodeDecode1Sg(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, c: Call) !void {
+    try check(c);
+    const prefetch = c.rows <= prefetch_rows;
+    if (p.use_1sg_fast and c.out == .bf16 and prefetch) {
+        e.setPipeline(p.dec_1sg);
+        bind(e, b, c);
+        e.dispatchGroups(mtl.Size.of(c.rows, c.heads / heads_per_sg, 1), mtl.Size.of(32, 1, 1));
+        return;
+    }
+    return encodeDecodeAs(p, e, b, c, prefetch);
+}
+
+/// R55.1 / R59.3: 0-ULP compressed-KV decode attention selecting 1-SG (`max_keys == 0` SWA or `max_keys <= one_sg_max_keys`), 2-SG (`max_keys <= 128`), or 5-SG.
+pub fn encodeDecodeComp(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, c: Call, max_keys: u32) !void {
+    try check(c);
+    const prefetch = c.rows <= prefetch_rows;
+    if (c.out == .bf16 and prefetch) {
+        if (max_keys == 0 and p.use_swa_fast) return encodeDecodeSwa(p, e, b, c);
+        if (p.use_1sg_fast and max_keys <= p.one_sg_max_keys) {
+            e.setPipeline(p.dec_1sg);
+            bind(e, b, c);
+            e.dispatchGroups(mtl.Size.of(c.rows, c.heads / heads_per_sg, 1), mtl.Size.of(32, 1, 1));
+            return;
+        }
+        const use_hs2 = p.hs2_min_rows > 0 and c.rows >= p.hs2_min_rows and c.heads % 2 == 0;
+        if (max_keys <= 128 and p.use_2sg_fast) {
+            if (use_hs2) {
+                e.setPipeline(p.dec_2sg_hs2);
+                bind(e, b, c);
+                e.dispatchGroups(mtl.Size.of(c.rows, c.heads / 2, 1), mtl.Size.of(64, 1, 1));
+                return;
+            }
+            e.setPipeline(p.dec_2sg);
+            bind(e, b, c);
+            e.dispatchGroups(mtl.Size.of(c.rows, c.heads / heads_per_sg, 1), mtl.Size.of(64, 1, 1));
+            return;
+        }
+        if (use_hs2) {
+            e.setPipeline(p.dec_hs2);
+            bind(e, b, c);
+            e.dispatchGroups(mtl.Size.of(c.rows, c.heads / 2, 1), mtl.Size.of(32 * chunks, 1, 1));
+            return;
+        }
+    }
+    return encodeDecodeAs(p, e, b, c, prefetch);
+}
+
 /// Decode rows of several slots, bf16 out: row r over its slot's window and compressed rows (`segs`, `slots` [rows]).
 pub fn encodeDecodeSegs(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, segs: Ref, slots: Ref, c: Call, prefetch: bool) !void {
     try check(c);
@@ -100,6 +236,64 @@ pub fn encodeDecodeSegs(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, seg
     e.setBuffer(segs.buf, segs.off, 9);
     e.setBuffer(slots.buf, slots.off, 10);
     e.dispatchGroups(mtl.Size.of(c.rows, c.heads / heads_per_sg, 1), mtl.Size.of(32 * chunks, 1, 1));
+}
+
+/// R51.1 / R55.1: 0-ULP SWA-only multi-slot single-SG decode attention, with HS=2 key sharing at `R >= hs2_min_rows`.
+pub fn encodeDecodeSegsSwa(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, segs: Ref, slots: Ref, c: Call, prefetch: bool) !void {
+    try check(c);
+    if (c.out != .bf16) return error.BadAttnShape;
+    if (p.use_swa_fast) {
+        if (prefetch and p.hs2_min_rows > 0 and c.rows >= p.hs2_min_rows and c.heads % 2 == 0) {
+            e.setPipeline(p.segs_swa_hs2);
+            bind(e, b, c);
+            e.setBuffer(segs.buf, segs.off, 9);
+            e.setBuffer(slots.buf, slots.off, 10);
+            e.dispatchGroups(mtl.Size.of(c.rows, c.heads / 2, 1), mtl.Size.of(32, 1, 1));
+            return;
+        }
+        e.setPipeline(p.segs_swa[@intFromBool(prefetch)]);
+        bind(e, b, c);
+        e.setBuffer(segs.buf, segs.off, 9);
+        e.setBuffer(slots.buf, slots.off, 10);
+        e.dispatchGroups(mtl.Size.of(c.rows, c.heads / heads_per_sg, 1), mtl.Size.of(32, 1, 1));
+        return;
+    }
+    return encodeDecodeSegs(p, e, b, segs, slots, c, prefetch);
+}
+
+/// R55.1: 0-ULP multi-slot compressed-KV decode attention selecting 1-SG / 2-SG / 5-SG + HS=2 key sharing.
+pub fn encodeDecodeSegsComp(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, segs: Ref, slots: Ref, c: Call, prefetch: bool, max_keys: u32) !void {
+    try check(c);
+    if (c.out != .bf16) return error.BadAttnShape;
+    if (prefetch) {
+        if (max_keys == 0 and p.use_swa_fast) return encodeDecodeSegsSwa(p, e, b, segs, slots, c, prefetch);
+        if (p.use_1sg_fast and max_keys <= p.one_sg_max_keys) {
+            e.setPipeline(p.segs_1sg);
+            bind(e, b, c);
+            e.setBuffer(segs.buf, segs.off, 9);
+            e.setBuffer(slots.buf, slots.off, 10);
+            e.dispatchGroups(mtl.Size.of(c.rows, c.heads / heads_per_sg, 1), mtl.Size.of(32, 1, 1));
+            return;
+        }
+        const use_hs2 = p.hs2_min_rows > 0 and c.rows >= p.hs2_min_rows and c.heads % 2 == 0;
+        if (max_keys <= 128 and p.use_2sg_fast) {
+            e.setPipeline(if (use_hs2) p.segs_2sg_hs2 else p.segs_2sg);
+            bind(e, b, c);
+            e.setBuffer(segs.buf, segs.off, 9);
+            e.setBuffer(slots.buf, slots.off, 10);
+            e.dispatchGroups(mtl.Size.of(c.rows, if (use_hs2) c.heads / 2 else c.heads / heads_per_sg, 1), mtl.Size.of(64, 1, 1));
+            return;
+        }
+        if (use_hs2) {
+            e.setPipeline(p.segs_hs2);
+            bind(e, b, c);
+            e.setBuffer(segs.buf, segs.off, 9);
+            e.setBuffer(slots.buf, slots.off, 10);
+            e.dispatchGroups(mtl.Size.of(c.rows, c.heads / 2, 1), mtl.Size.of(32 * chunks, 1, 1));
+            return;
+        }
+    }
+    return encodeDecodeSegs(p, e, b, segs, slots, c, prefetch);
 }
 
 /// Prompt rows: consecutive positions of one stream over a linear window buffer (`wbase` >= 0); bits equal decode's.

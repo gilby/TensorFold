@@ -22,7 +22,20 @@ pub const Ref = struct {
 pub const max_runs = 6;
 
 /// A run of a split stack: one member (0.6.6 calls each apart), rows [row, row + n) of the fused output, bytes its own.
-pub const Run = struct { w: Ref, s: Ref, b: Ref, row: u32, n: u32, bits: u8, group: u16, tfq3_ends: [max_runs - 1]u32 = @splat(0) };
+pub const Run = struct {
+    w: Ref,
+    s: Ref,
+    b: Ref,
+    row: u32,
+    n: u32,
+    bits: u8,
+    group: u16,
+    tfq3_ends: [max_runs - 1]u32 = @splat(0),
+    sioq_rot_left: u64 = 0,
+    sioq_rot_right: u64 = 0,
+    sioq_flags: u32 = 0,
+    sioq_rotated: bool = false,
+};
 
 /// An MLX affine matrix: w [n, k bits / 32] u32, s and b [n, k / group] bf16 (stacked: [e, n, ...]); or `fp8`.
 pub const Affine = struct {
@@ -37,6 +50,10 @@ pub const Affine = struct {
     runs: [max_runs - 1]Run = undefined,
     fp8: bool = false, // the FP8 checkpoint's E4M3 codes [n, k], s its f32 scales [n / 128, k / 128], no b
     tfq3_ends: [max_runs - 1]u32 = @splat(0), // Member ends; zero means standalone TFQ3
+    sioq_rot_left: u64 = 0,
+    sioq_rot_right: u64 = 0,
+    sioq_flags: u32 = 0,
+    sioq_rotated: bool = false,
 
     pub fn width(q: Affine) Width {
         return .{ .bits = q.bits, .group = q.group };
@@ -45,7 +62,20 @@ pub const Affine = struct {
     /// Run `i` (the first: the matrix's own bytes and width).
     pub fn run(q: Affine, i: usize) Run {
         if (i > 0) return q.runs[i - 1];
-        return .{ .w = q.w, .s = q.s, .b = q.b, .row = 0, .n = if (q.more == 0) q.n else q.runs[0].row, .bits = q.bits, .group = q.group, .tfq3_ends = q.tfq3_ends };
+        return .{
+            .w = q.w,
+            .s = q.s,
+            .b = q.b,
+            .row = 0,
+            .n = if (q.more == 0) q.n else q.runs[0].row,
+            .bits = q.bits,
+            .group = q.group,
+            .tfq3_ends = q.tfq3_ends,
+            .sioq_rot_left = q.sioq_rot_left,
+            .sioq_rot_right = q.sioq_rot_right,
+            .sioq_flags = q.sioq_flags,
+            .sioq_rotated = q.sioq_rotated,
+        };
     }
 };
 
@@ -94,6 +124,7 @@ pub fn cut(lo: usize, k: usize, w: Width) ?[2][2]usize {
 pub const Tally = struct {
     count: [9][3]u32 = @splat(@splat(0)), // by bits, then group 32, 64, 128
     tfq3: [6]u32 = @splat(0),
+    sioq: [17]u32 = @splat(0),
     fp8: u32 = 0,
 
     pub fn add(t: *Tally, v: anytype) void {
@@ -106,7 +137,12 @@ pub const Tally = struct {
             for (0..@as(usize, v.more) + 1) |i| {
                 const r = v.run(i);
                 if (r.n > 0 and r.bits > 0) {
-                    if (r.group == 512 and r.bits < 6) t.tfq3[r.bits] += 1 else t.count[r.bits][std.math.log2_int(u16, r.group) - 5] += 1;
+                    if (r.group == 1024 and r.bits < 17)
+                        t.sioq[r.bits] += 1
+                    else if (r.group == 512 and r.bits < 6)
+                        t.tfq3[r.bits] += 1
+                    else
+                        t.count[r.bits][std.math.log2_int(u16, r.group) - 5] += 1;
                 }
             }
             return;
@@ -133,6 +169,10 @@ pub const Tally = struct {
             const sep = if (n == 0) "" else ", ";
             n += (std.fmt.bufPrint(buf[n..], "{s}TFQ3 {d}b x{d}", .{ sep, bits, x }) catch return buf[0..n]).len;
         };
+        for (t.sioq, 0..) |x, rq4| if (x > 0) {
+            const sep = if (n == 0) "" else ", ";
+            n += (std.fmt.bufPrint(buf[n..], "{s}SIOQ5 q4={d} x{d}", .{ sep, rq4, x }) catch return buf[0..n]).len;
+        };
         if (t.fp8 > 0) n += (std.fmt.bufPrint(buf[n..], "{s}FP8 E4M3/128x128 x{d}", .{ if (n == 0) "" else ", ", t.fp8 }) catch return buf[0..n]).len;
         return buf[0..n];
     }
@@ -144,12 +184,12 @@ pub const Path = enum { embed, kda_in, kda_gate, kda_out, mla_in, mla_q, kv_b, m
 /// The code widths the row kernels (glm_rows.metal, after core/row_projection.metal) unpack, in groups of 32, 64, 128.
 pub const row_bits = [_]u8{ 2, 3, 4, 5, 6, 8 };
 
-/// Whether a path's kernels read `w`: kv_b 4/64, the embedding 4/6/8 in groups of 64, the rest the row kernels' widths.
+/// Whether a path's kernels read `w`: kv_b 4/64 or 8/64, the embedding 4/6/8 in groups of 64, the rest the row kernels' widths.
 pub fn reads(path: Path, w: Width) bool {
     return switch (path) {
-        .kv_b => std.meta.eql(w, quant.uniform),
+        .kv_b => w.group == 64 and (w.bits == 4 or w.bits == 8),
         .embed => w.group == 64 and (w.bits == 4 or w.bits == 6 or w.bits == 8),
-        else => (w.group == 512 and (w.bits == 4 or w.bits == 5)) or (std.mem.indexOfScalar(u8, &row_bits, w.bits) != null and (w.group == 32 or w.group == 64 or w.group == 128)),
+        else => (w.group == 1024 and (w.bits >= 8 and w.bits <= 16)) or (w.group == 512 and (w.bits == 4 or w.bits == 5)) or (std.mem.indexOfScalar(u8, &row_bits, w.bits) != null and (w.group == 32 or w.group == 64 or w.group == 128)),
     };
 }
 
@@ -222,8 +262,9 @@ test "every device path admits 4/64; the oQ widths where their kernels read them
     for ([_]Width{ .{ .bits = 2, .group = 64 }, .{ .bits = 5, .group = 64 }, .{ .bits = 6, .group = 64 }, .{ .bits = 8, .group = 64 }, .{ .bits = 3, .group = 32 }, .{ .bits = 5, .group = 128 } }) |w|
         for ([_]Path{ .kda_in, .kda_gate, .kda_out, .mla_in, .mla_q, .mla_out, .dense_mlp, .shared_expert, .routed_experts, .head, .eh_proj }) |p| try admit("x", p, w, 64);
     try admit("x", .embed, .{ .bits = 8, .group = 64 }, 64);
+    try admit("x", .kv_b, .{ .bits = 8, .group = 64 }, 64);
     try testing.expectError(error.UnsupportedWidth, admit("x", .embed, .{ .bits = 2, .group = 64 }, 64));
-    try testing.expectError(error.UnsupportedWidth, admit("x", .kv_b, .{ .bits = 8, .group = 64 }, 64));
+    try testing.expectError(error.UnsupportedWidth, admit("x", .kv_b, .{ .bits = 6, .group = 64 }, 64));
 }
 
 test "a matrix of another width or a split stack needs the other widths' pipelines; 4/64 and none do not" {

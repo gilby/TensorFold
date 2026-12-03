@@ -20,6 +20,100 @@ inline bfloat glm_rows_glu(float gv, float uv, float limit) {
   return (gt * sigmoid_fast(gt)) * up;
 }
 
+// Unpack 16 codes of `BITS` width at `w` into `q[16]` ONCE per column (shared across all MB rows in registers!).
+template <int BITS>
+inline void glm_rp_unpack16(const device uint8_t* w, thread float* q) {
+  if (BITS == 2) {
+    const uint v = *(const device uint*)w;
+    for (int i = 0; i < 16; i++) q[i] = float(v & (3u << (2 * i)));
+  } else if (BITS == 4) {
+    const device uint16_t* ws = (const device uint16_t*)w;
+    for (int i = 0; i < 4; i++) {
+      const int v = ws[i];
+      q[4 * i] = float(v & 0x000f); q[4 * i + 1] = float(v & 0x00f0); q[4 * i + 2] = float(v & 0x0f00); q[4 * i + 3] = float(v & 0xf000);
+    }
+  } else if (BITS == 6) {
+    for (int i = 0; i < 4; i++) {
+      const device uint8_t* p = w + 3 * i;
+      q[4 * i] = float(p[0] & 0x3f);
+      q[4 * i + 1] = float(((p[0] >> 6) & 0x03) | ((p[1] & 0x0f) << 2));
+      q[4 * i + 2] = float(((p[1] >> 4) & 0x0f) | ((p[2] & 0x03) << 4));
+      q[4 * i + 3] = float((p[2] >> 2) & 0x3f);
+    }
+  } else if (BITS == 3) {
+    for (int i = 0; i < 2; i++) {
+      const device uint8_t* p = w + 3 * i;
+      const uint v = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
+      for (int j = 0; j < 8; j++) q[8 * i + j] = float((v >> (3 * j)) & 7u);
+    }
+  } else if (BITS == 5) {
+    for (int i = 0; i < 2; i++) {
+      const device uint8_t* p = w + 5 * i;
+      const uint lo = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24), hi = p[4];
+      for (int j = 0; j < 6; j++) q[8 * i + j] = float((lo >> (5 * j)) & 31u);
+      q[8 * i + 6] = float(((lo >> 30) | (hi << 2)) & 31u);
+      q[8 * i + 7] = float(hi >> 3);
+    }
+  } else {
+    for (int i = 0; i < 16; i++) q[i] = float(w[i]);
+  }
+}
+
+// Single-pass clamped multi-row dot (`1 <= rem <= MB`, compile-time unrolled `r = 0..MB-1` so `acc[MB][2]` stays
+// 100% in VGPRs with zero stack indexing, `q0/q1` unpacked ONCE per column, 0-ULP identical to `glm_rows_pass<1>`!).
+template <int MB, int BITS>
+inline void glm_rows_clamped_pass(const device uint8_t* wr, const device bfloat* sr, const device bfloat* br,
+                                  const device bfloat* x0, int m, int rem, constant GlmRowDims& d,
+                                  device bfloat* o0, int cols, uint lane) {
+  const int K = d.k, GS = d.group;
+  const int KB = K * BITS / 8;
+  const int KG = K / GS;
+  const int FULL = K / 512 * 512;
+  const int per_lane = GS / 16;
+  const device uint8_t* w = wr + lane * (16 * BITS / 8);
+  const device bfloat* sc = sr + lane / per_lane;
+  const device bfloat* bi = br + lane / per_lane;
+  const int xl = int(lane) * 16;
+
+  float acc[MB][2];
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < MB; r++) { acc[r][0] = 0.0f; acc[r][1] = 0.0f; }
+
+  for (int k0 = 0; k0 <= FULL; k0 += 512) {
+    if (k0 == FULL && !(FULL < K && int(lane) < (K - FULL) / 16)) break;
+    for (int j = 0; j < cols; j++) {
+      float q[16];
+      glm_rp_unpack16<BITS>(w + j * KB, q);
+      const float sc_j = float(sc[j * KG]), bi_j = float(bi[j * KG]);
+      #pragma clang loop unroll(full)
+      for (int r = 0; r < MB; r++) {
+        const int rr = TF_RP_BAD_ROWS ? 0 : metal::min(r, rem - 1);
+        float xt[16];
+        const float sum = tf_rp_load16<BITS, false>(x0 + size_t(m + rr) * d.ldx + xl + k0, xt);
+        float a0 = 0.0f;
+        for (int i = 0; i < 4; i++)
+          a0 += (xt[4 * i] * q[4 * i] + xt[4 * i + 1] * q[4 * i + 1] +
+                 xt[4 * i + 2] * q[4 * i + 2] + xt[4 * i + 3] * q[4 * i + 3]);
+        acc[r][j] += sc_j * a0 + sum * bi_j;
+      }
+    }
+    w += 512 * BITS / 8; sc += 512 / GS; bi += 512 / GS;
+  }
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < MB; r++) {
+    acc[r][0] = simd_sum(acc[r][0]);
+    if (cols > 1) acc[r][1] = simd_sum(acc[r][1]);
+  }
+  if (lane == 0) {
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < MB; r++) {
+      if (r < rem) {
+        for (int j = 0; j < cols; j++) o0[size_t(m + r) * d.ldo + j] = bfloat(acc[r][j]);
+      }
+    }
+  }
+}
+
 // MB rows from m (ldx apart from x0) through the 2 columns at w into o0's rows: tf_rp_rows_at's sums, one pass over w.
 template <int MB, int BITS>
 inline void glm_rows_pass(const device uint8_t* w, const device bfloat* s, const device bfloat* b, const device bfloat* x0,
@@ -107,17 +201,184 @@ template <int BITS, bool WIDE>
   int m = 0;
   if (WIDE) {
     #pragma clang loop unroll(disable)
-    for (; m + 8 <= d.rows; m += 8) glm_rows_pass<8, BITS>(wr, sr, br, x0, m, d, o0, cols, lane);
-    if (m + 4 <= d.rows) {
-      glm_rows_pass<4, BITS>(wr, sr, br, x0, m, d, o0, cols, lane);
-      m += 4;
+    for (; m + 8 <= d.rows; m += 8) glm_rows_clamped_pass<8, BITS>(wr, sr, br, x0, m, 8, d, o0, cols, lane);
+    const int rem = d.rows - m;
+    if (rem > 4) {
+      glm_rows_clamped_pass<8, BITS>(wr, sr, br, x0, m, rem, d, o0, cols, lane);
+      return;
+    } else if (rem > 0) {
+      glm_rows_clamped_pass<4, BITS>(wr, sr, br, x0, m, rem, d, o0, cols, lane);
+      return;
     }
+    return;
   }
   #pragma clang loop unroll(disable)
   for (const int end = m + 3 * glm_threes(d.rows - m); m < end; m += 3) glm_rows_pass<3, BITS>(wr, sr, br, x0, m, d, o0, cols, lane);
   #pragma clang loop unroll(disable)
   for (; m + 2 <= d.rows; m += 2) glm_rows_pass<2, BITS>(wr, sr, br, x0, m, d, o0, cols, lane);
   if (m < d.rows) glm_rows_pass<1, BITS>(wr, sr, br, x0, m, d, o0, cols, lane);
+}
+
+template <int MB, int BITS>
+inline void glm_rows_glu_clamped_pass(const device uint8_t* wg_r, const device bfloat* sg_r, const device bfloat* bg_r,
+                                      const device uint8_t* wu_r, const device bfloat* su_r, const device bfloat* bu_r,
+                                      const device bfloat* x0, int m, int rem, constant GlmPickDims& d,
+                                      device bfloat* o0, int cols, uint lane) {
+  const int K = d.k, GS = d.group;
+  const int KB = K * BITS / 8;
+  const int KG = K / GS;
+  const int FULL = K / 512 * 512;
+  const int per_lane = GS / 16;
+  const device uint8_t* wg = wg_r + lane * (16 * BITS / 8);
+  const device bfloat* sg = sg_r + lane / per_lane;
+  const device bfloat* bg = bg_r + lane / per_lane;
+  const device uint8_t* wu = wu_r + lane * (16 * BITS / 8);
+  const device bfloat* su = su_r + lane / per_lane;
+  const device bfloat* bu = bu_r + lane / per_lane;
+  const int xl = int(lane) * 16;
+
+  float acc[MB][2], up[MB][2];
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < MB; r++) {
+    acc[r][0] = 0.0f; acc[r][1] = 0.0f;
+    up[r][0]  = 0.0f; up[r][1]  = 0.0f;
+  }
+
+  for (int k0 = 0; k0 <= FULL; k0 += 512) {
+    if (k0 == FULL && !(FULL < K && int(lane) < (K - FULL) / 16)) break;
+    float qg0[16], qg1[16];
+    glm_rp_unpack16<BITS>(wg, qg0);
+    if (cols > 1) glm_rp_unpack16<BITS>(wg + KB, qg1);
+    const float scg0 = float(sg[0]), big0 = float(bg[0]);
+    const float scg1 = cols > 1 ? float(sg[KG]) : 0.0f;
+    const float big1 = cols > 1 ? float(bg[KG]) : 0.0f;
+
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < MB; r++) {
+      const int rr = TF_RP_BAD_ROWS ? 0 : metal::min(r, rem - 1);
+      float xt[16];
+      const float sum = tf_rp_load16<BITS, false>(x0 + size_t(m + rr) * K + xl + k0, xt);
+      float a0 = 0.0f;
+      for (int i = 0; i < 4; i++)
+        a0 += (xt[4 * i] * qg0[4 * i] + xt[4 * i + 1] * qg0[4 * i + 1] +
+               xt[4 * i + 2] * qg0[4 * i + 2] + xt[4 * i + 3] * qg0[4 * i + 3]);
+      acc[r][0] += scg0 * a0 + sum * big0;
+      if (cols > 1) {
+        float a1 = 0.0f;
+        for (int i = 0; i < 4; i++)
+          a1 += (xt[4 * i] * qg1[4 * i] + xt[4 * i + 1] * qg1[4 * i + 1] +
+                 xt[4 * i + 2] * qg1[4 * i + 2] + xt[4 * i + 3] * qg1[4 * i + 3]);
+        acc[r][1] += scg1 * a1 + sum * big1;
+      }
+    }
+
+    float qu0[16], qu1[16];
+    glm_rp_unpack16<BITS>(wu, qu0);
+    if (cols > 1) glm_rp_unpack16<BITS>(wu + KB, qu1);
+    const float scu0 = float(su[0]), biu0 = float(bu[0]);
+    const float scu1 = cols > 1 ? float(su[KG]) : 0.0f;
+    const float biu1 = cols > 1 ? float(bu[KG]) : 0.0f;
+
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < MB; r++) {
+      const int rr = TF_RP_BAD_ROWS ? 0 : metal::min(r, rem - 1);
+      float xt[16];
+      const float sum = tf_rp_load16<BITS, false>(x0 + size_t(m + rr) * K + xl + k0, xt);
+      float a0 = 0.0f;
+      for (int i = 0; i < 4; i++)
+        a0 += (xt[4 * i] * qu0[4 * i] + xt[4 * i + 1] * qu0[4 * i + 1] +
+               xt[4 * i + 2] * qu0[4 * i + 2] + xt[4 * i + 3] * qu0[4 * i + 3]);
+      up[r][0] += scu0 * a0 + sum * biu0;
+      if (cols > 1) {
+        float a1 = 0.0f;
+        for (int i = 0; i < 4; i++)
+          a1 += (xt[4 * i] * qu1[4 * i] + xt[4 * i + 1] * qu1[4 * i + 1] +
+                 xt[4 * i + 2] * qu1[4 * i + 2] + xt[4 * i + 3] * qu1[4 * i + 3]);
+        up[r][1] += scu1 * a1 + sum * biu1;
+      }
+    }
+
+    wg += 512 * BITS / 8; sg += 512 / GS; bg += 512 / GS;
+    wu += 512 * BITS / 8; su += 512 / GS; bu += 512 / GS;
+  }
+
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < MB; r++) {
+    acc[r][0] = simd_sum(acc[r][0]);
+    up[r][0]  = simd_sum(up[r][0]);
+    if (cols > 1) {
+      acc[r][1] = simd_sum(acc[r][1]);
+      up[r][1]  = simd_sum(up[r][1]);
+    }
+  }
+  if (lane == 0) {
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < MB; r++) {
+      if (r < rem) {
+        for (int j = 0; j < cols; j++) o0[size_t(m + r) * d.ldo + j] = glm_rows_glu(acc[r][j], up[r][j], d.lim);
+      }
+    }
+  }
+}
+
+template <int MB, int BITS>
+inline void glm_rows_glu_pass(const device uint8_t* wg, const device bfloat* sg, const device bfloat* bg,
+                              const device uint8_t* wu, const device bfloat* su, const device bfloat* bu,
+                              const device bfloat* x0, int m, constant GlmPickDims& d, device bfloat* o0,
+                              int cols, uint lane) {
+  TfRpRows<MB> x;
+  for (int r = 0; r < MB; r++) x.x[r] = x0 + size_t(m + r) * d.k;
+  float acc[MB][2];
+  float up[MB][2];
+  tf_rp_rows_at<2, MB, BITS, false>(wg, sg, bg, x, d.k, d.group, lane, acc);
+  tf_rp_rows_at<2, MB, BITS, false>(wu, su, bu, x, d.k, d.group, lane, up);
+  if (lane == 0)
+    for (int r = 0; r < MB; r++)
+      for (int j = 0; j < cols; j++) o0[size_t(m + r) * d.ldo + j] = glm_rows_glu(acc[r][j], up[r][j], d.lim);
+}
+
+// Multi-row dense SwiGLU (reads gate W and up W2 ONCE across up to 8 rows instead of re-streaming per row via byIds).
+// 2 columns per simdgroup, 2 simdgroups per TG, grid ((n + 3) / 4, 1, 1); 0-ULP identical to glm_rows_ids<BITS, true>.
+template <int BITS, bool WIDE>
+[[max_total_threads_per_threadgroup(64)]]
+[[kernel]] void glm_rows_dense_glu(const device bfloat* X [[buffer(0)]], const device uint32_t* W [[buffer(1)]],
+                                   const device bfloat* S [[buffer(2)]], const device bfloat* B [[buffer(3)]],
+                                   constant GlmPickDims& d [[buffer(4)]], device bfloat* OUT [[buffer(5)]],
+                                   const device uint32_t* W2 [[buffer(6)]], const device bfloat* S2 [[buffer(7)]],
+                                   const device bfloat* B2 [[buffer(8)]],
+                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                   uint3 tg [[threadgroup_position_in_grid]]) {
+  const int row0 = (int(tg.x) * 2 + int(sg)) * 2;
+  if (row0 >= d.n) return;
+  const size_t kb = size_t(d.k) * BITS / 8, kg = size_t(d.k / d.group);
+  const device uint8_t* wg = (const device uint8_t*)W + size_t(row0) * kb;
+  const device bfloat* s_g = S + size_t(row0) * kg;
+  const device bfloat* b_g = B + size_t(row0) * kg;
+  const device uint8_t* wu = (const device uint8_t*)W2 + size_t(row0) * kb;
+  const device bfloat* s_u = S2 + size_t(row0) * kg;
+  const device bfloat* b_u = B2 + size_t(row0) * kg;
+  device bfloat* o0 = OUT + row0;
+  const int cols = metal::min(2, d.n - row0);
+  int m = 0;
+  if (WIDE) {
+    #pragma clang loop unroll(disable)
+    for (; m + 8 <= d.slots; m += 8) glm_rows_glu_clamped_pass<8, BITS>(wg, s_g, b_g, wu, s_u, b_u, X, m, 8, d, o0, cols, lane);
+    const int rem = d.slots - m;
+    if (rem > 4) {
+      glm_rows_glu_clamped_pass<8, BITS>(wg, s_g, b_g, wu, s_u, b_u, X, m, rem, d, o0, cols, lane);
+      return;
+    } else if (rem > 0) {
+      glm_rows_glu_clamped_pass<4, BITS>(wg, s_g, b_g, wu, s_u, b_u, X, m, rem, d, o0, cols, lane);
+      return;
+    }
+    return;
+  }
+  #pragma clang loop unroll(disable)
+  for (const int end = m + 3 * glm_threes(d.slots - m); m < end; m += 3)
+    glm_rows_glu_pass<3, BITS>(wg, s_g, b_g, wu, s_u, b_u, X, m, d, o0, cols, lane);
+  #pragma clang loop unroll(disable)
+  for (; m + 2 <= d.slots; m += 2) glm_rows_glu_pass<2, BITS>(wg, s_g, b_g, wu, s_u, b_u, X, m, d, o0, cols, lane);
+  if (m < d.slots) glm_rows_glu_pass<1, BITS>(wg, s_g, b_g, wu, s_u, b_u, X, m, d, o0, cols, lane);
 }
 
 // Slot y through expert ids[y] on x row y / repeat (GLU: gate W and up W2, SwiGLU'd); grid (n / 8, slots).
@@ -413,6 +674,8 @@ template [[host_name("glm_rows_bf16_nax")]] [[kernel]] decltype(glm_rows_bf16_na
 #define GLM_ROWS_AT(B)                                                                                                 \
   template [[host_name("glm_rows_q" #B)]] [[kernel]] decltype(glm_rows<B, false>) glm_rows<B, false>;                                \
   template [[host_name("glm_rows_wide_q" #B)]] [[kernel]] decltype(glm_rows<B, true>) glm_rows<B, true>;                                \
+  template [[host_name("glm_rows_dense_glu_q" #B)]] [[kernel]] decltype(glm_rows_dense_glu<B, false>) glm_rows_dense_glu<B, false>;      \
+  template [[host_name("glm_rows_dense_glu_wide_q" #B)]] [[kernel]] decltype(glm_rows_dense_glu<B, true>) glm_rows_dense_glu<B, true>;    \
   template [[host_name("glm_rows_ids_q" #B)]] [[kernel]] decltype(glm_rows_ids<B, false>) glm_rows_ids<B, false>;      \
   template [[host_name("glm_rows_glu_ids_q" #B)]] [[kernel]] decltype(glm_rows_ids<B, true>) glm_rows_ids<B, true>;    \
   template [[host_name("glm_rows_sorted_q" #B)]] [[kernel]] decltype(glm_rows_sorted<B, false>) glm_rows_sorted<B, false>; \

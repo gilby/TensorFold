@@ -5,6 +5,9 @@ const host = @import("dsv41");
 const glue = @import("glue.zig");
 const experts = @import("experts.zig");
 const mapped = @import("mapped.zig");
+pub const sioq_weights = @import("sioq_weights.zig");
+pub const tfq5_dsv41 = @import("tfq5_dsv41.zig");
+pub const fitq_dsv41 = @import("fitq_dsv41.zig");
 
 const Config = host.config.Config;
 const Pack = host.pack.Pack;
@@ -21,8 +24,8 @@ const align_raw: u32 = 8;
 /// Distinct buffers one layer's addresses and Refs may span (its arena and the mapped shards it touches).
 pub const max_backing = 8;
 
-/// A dense FP8 projection: E4M3 codes [n][k] and E8M0 scales [n/32][k/32].
-pub const Fp8 = struct { w: Ref, s: Ref, k: u32, n: u32 };
+/// A dense FP8 projection: E4M3 codes [n][k], E8M0 scales [n/32][k/32], and optional pre-converted int8 shadow for `--prompt-precision int8`.
+pub const Fp8 = struct { w: Ref, s: Ref, k: u32, n: u32, w_i8: ?Ref = null };
 
 /// A named dense FP8 projection of one layer for timing runs.
 pub const NamedFp8 = struct { name: []const u8, w: Fp8 };
@@ -86,6 +89,12 @@ pub const Layer = struct {
     gate_bvl: ?Ref = null,
     shared: [3]Fp8,
     engram: ?Engram = null,
+    /// Optional SIOQ v5 layer view (512 GiB L0 FP8/MXFP4+UE8M0+tANS or 256 GiB P1 3.00b ring128 + NVMe tANS).
+    sioq: ?sioq_weights.Layer = null,
+    /// Optional direct TFQ5 v5 (`.tffp5`) routed-expert layer view.
+    tfq5: ?tfq5_dsv41.Layer = null,
+    /// Optional direct FITQ v1.0 (`.fitq`) routed-expert layer view.
+    fitq: ?fitq_dsv41.Layer = null,
 
     /// the arena, then each mapped shard buffer a tensor of this layer lives in
     back: [max_backing]mtl.Buffer = undefined,
@@ -249,7 +258,37 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
 
 /// As `load`, with raw tensors wrapped in `map`'s shard buffers where their file offsets allow, the rest copied.
 pub fn loadFrom(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config, layer: u32, map: ?*Map) !Layer {
-    if (c.format != .release_fp8) return error.UnsupportedFormat;
+    return loadFromWithSioq(a, io, device, pack, c, layer, map, null);
+}
+
+/// As `loadFrom`, additionally binding zero-copy SIOQ v5 tensors from `sioq_pack` when present and skipping
+/// duplicate safetensors expert weights already provided by `.sioq`.
+pub fn loadFromWithSioq(
+    a: std.mem.Allocator,
+    io: std.Io,
+    device: mtl.Device,
+    pack: *const Pack,
+    c: *const Config,
+    layer: u32,
+    map: ?*Map,
+    sioq_pack: ?*const sioq_weights.Pack,
+) !Layer {
+    return loadFromWithExt(a, io, device, pack, c, layer, map, sioq_pack, null, null);
+}
+
+pub fn loadFromWithExt(
+    a: std.mem.Allocator,
+    io: std.Io,
+    device: mtl.Device,
+    pack: *const Pack,
+    c: *const Config,
+    layer: u32,
+    map: ?*Map,
+    sioq_pack: ?*const sioq_weights.Pack,
+    tfq5_pack: ?*const tfq5_dsv41.Pack,
+    fitq_pack: ?*const fitq_dsv41.Pack,
+) !Layer {
+    if (c.format != .release_fp8 and c.format != .sioq5 and c.format != .tfq5 and c.format != .fitq) return error.UnsupportedFormat;
     const ex = c.expertsOf(layer);
     var l: Loader = .{ .a = a, .pack = pack, .map = map };
     defer l.items.deinit(a);
@@ -262,6 +301,23 @@ pub fn loadFrom(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *con
     var w: Layer = undefined;
     w.layer = layer;
     w.gate_bvl = null;
+    w.sioq = null;
+    w.tfq5 = null;
+    w.fitq = null;
+    if (sioq_pack) |np| {
+        const nl = np.layerView(layer, c.layers);
+        if (nl.hasExperts() or nl.hasShared() or nl.engram.tans_view != null) {
+            w.sioq = nl;
+        }
+    }
+    if (tfq5_pack) |tp| {
+        w.tfq5 = tp.layerView(layer);
+    }
+    if (fitq_pack) |fp| {
+        w.fitq = fp.layerView(layer);
+    }
+    const skip_st_experts = (if (w.sioq) |*nl| nl.hasExperts() else false) or (w.tfq5 != null) or (w.fitq != null);
+    const skip_st_shared = if (w.sioq) |*nl| nl.hasShared() else false;
     const wq_a = try l.fp8(block, "attn.wq_a", c.hidden, c.q_lora);
     const wkv = try l.fp8(block, "attn.wkv", c.hidden, c.head_dim);
     const wq_b = try l.fp8(block, "attn.wq_b", c.q_lora, c.heads * c.head_dim);
@@ -277,28 +333,36 @@ pub fn loadFrom(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *con
         ix_wk = try l.half(block, "attn.indexer.wk", c.head_dim, c.index_dim);
     }
     if (c.isIndexSource(layer)) ix_wq_b = try l.fp8(block, "attn.indexer.wq_b", c.q_lora, c.index_heads * c.index_dim);
-    const shared = [3]Fp8Place{
+    const dummy_fp8: Fp8Place = .{ .w = .{ .off = 0 }, .s = .{ .off = 0 }, .k = c.hidden, .n = c.expert_width };
+    const shared = if (skip_st_shared) [3]Fp8Place{ dummy_fp8, dummy_fp8, dummy_fp8 } else [3]Fp8Place{
         try l.fp8(block, "ffn.shared_experts.w1", c.hidden, c.expert_width),
         try l.fp8(block, "ffn.shared_experts.w2", c.expert_width, c.hidden),
         try l.fp8(block, "ffn.shared_experts.w3", c.hidden, c.expert_width),
     };
     var eng_wkv: ?Fp8Place = null;
     if (c.isEngram(layer)) eng_wkv = try l.fp8(block, "engram.wkv", c.hashCols() * c.engram_head_dim, (c.hc_mult + 1) * c.hidden);
-    const ptrs = try a.alloc([6]Place, ex.count);
-    defer a.free(ptrs);
-    for (ptrs, 0..) |*p, e| {
-        const w1 = try l.mxfp4(block, @intCast(e), .w1, c);
-        const w3 = try l.mxfp4(block, @intCast(e), .w3, c);
-        const w2 = try l.mxfp4(block, @intCast(e), .w2, c);
-        p.* = .{ w1[0], w1[1], w3[0], w3[1], w2[0], w2[1] };
-    }
+    const ptrs: ?[][6]Place = if (skip_st_experts) null else blk: {
+        const arr = try a.alloc([6]Place, ex.count);
+        errdefer a.free(arr);
+        for (arr, 0..) |*p, e| {
+            const w1 = try l.mxfp4(block, @intCast(e), .w1, c);
+            const w3 = try l.mxfp4(block, @intCast(e), .w3, c);
+            const w2 = try l.mxfp4(block, @intCast(e), .w2, c);
+            p.* = .{ w1[0], w1[1], w3[0], w3[1], w2[0], w2[1] };
+        }
+        break :blk arr;
+    };
+    defer if (ptrs) |arr| a.free(arr);
     const arena = try device.buffer(@max(l.size, 256), mtl.ResourceOptions.shared);
     errdefer arena.deinit();
     try l.fill(io, arena.contents()[0..l.size]);
-    const table = try device.buffer(ex.count * @sizeOf(experts.ExpertPtrs), mtl.ResourceOptions.shared);
+    const table_bytes = if (skip_st_experts) @as(usize, 256) else ex.count * @sizeOf(experts.ExpertPtrs);
+    const table = try device.buffer(table_bytes, mtl.ResourceOptions.shared);
     errdefer table.deinit();
-    for (table.slice(experts.ExpertPtrs, ex.count), ptrs) |*t, p| {
-        t.* = .{ .w1p = p[0].addr(arena), .w1s = p[1].addr(arena), .w3p = p[2].addr(arena), .w3s = p[3].addr(arena), .w2p = p[4].addr(arena), .w2s = p[5].addr(arena) };
+    if (ptrs) |arr| {
+        for (table.slice(experts.ExpertPtrs, ex.count), arr) |*t, p| {
+            t.* = .{ .w1p = p[0].addr(arena), .w1s = p[1].addr(arena), .w3p = p[2].addr(arena), .w3s = p[3].addr(arena), .w2p = p[4].addr(arena), .w2s = p[5].addr(arena) };
+        }
     }
     w.arena = arena;
     w.table = table;
@@ -344,14 +408,21 @@ pub fn loadFrom(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *con
     return w;
 }
 
-/// The model's tensors outside the blocks: embed and head [vocab][hidden] bf16, the final norm in fp32.
+/// The model's tensors outside the blocks: embed and head [vocab][hidden] bf16, the final norm in fp32,
+/// plus optional SLC-resident FP4+FP16 proxy head + exact L2 error bounds for certified exact decode (`CERT_HEAD`) and drafters.
 pub const Top = struct {
     arena: mtl.Buffer,
     embed: Ref,
     norm: Ref,
     head: Ref,
+    fp4_buf: ?mtl.Buffer = null,
+    fp4_w: ?Ref = null,
+    fp4_s: ?Ref = null,
+    fp4_err: ?Ref = null,
+    cert_is_i8: bool = false,
 
     pub fn deinit(t: *Top) void {
+        if (t.fp4_buf) |b| b.deinit();
         t.arena.deinit();
     }
 };

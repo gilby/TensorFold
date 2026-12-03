@@ -40,6 +40,13 @@ pub const Map = struct {
     stats: Stats = .{},
 
     pub fn open(a: std.mem.Allocator, device: mtl.Device, pack: *const Pack) !Map {
+        return openOpts(a, device, pack, false);
+    }
+
+    /// When `skip_experts` is true (SIOQ pack owns routed experts), shards dominated by superseded
+    /// safetensors `.experts.` tensors are marked `table_heavy` so their few non-expert tensors are
+    /// copied instead of wiring ~210 GiB of unused safetensors experts alongside the `.sioq` shards.
+    pub fn openOpts(a: std.mem.Allocator, device: mtl.Device, pack: *const Pack, skip_experts: bool) !Map {
         if (pack.dir.len == 0) return error.HeaderOnlyPack;
         var m: Map = .{ .a = a, .device = device, .arena = std.heap.ArenaAllocator.init(a), .paths = &.{}, .table_heavy = &.{}, .shards = &.{}, .max_buffer = device.maxBufferLength() };
         errdefer m.arena.deinit();
@@ -55,7 +62,9 @@ pub const Map = struct {
         var it = pack.names.iterator();
         while (it.next()) |e| {
             total[e.value_ptr.file] += e.value_ptr.nbytes;
-            if (isTable(e.key_ptr.*)) table[e.value_ptr.file] += e.value_ptr.nbytes;
+            if (isTable(e.key_ptr.*) or (skip_experts and std.mem.indexOf(u8, e.key_ptr.*, ".experts.") != null)) {
+                table[e.value_ptr.file] += e.value_ptr.nbytes;
+            }
         }
         const heavy = try a.alloc(bool, n);
         errdefer a.free(heavy);

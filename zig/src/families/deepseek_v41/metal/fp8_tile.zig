@@ -7,7 +7,7 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 pub const Out = enum { f32, bf16 };
 pub const Call = struct { k: u32, n: u32, rows: u32, out: Out = .f32 };
 /// Launches of one call shape in grid y: the byte strides from one launch's x, weight, scale and output to the next.
-pub const Batch = struct { n: u32 = 1, xs: i64 = 0, ws: i64 = 0, ss: i64 = 0, ys: i64 = 0 };
+pub const Batch = struct { n: u32 = 1, xs: i64 = 0, ws: i64 = 0, ss: i64 = 0, ys: i64 = 0, x_row_stride: u32 = 0, y_row_stride: u32 = 0 };
 
 pub const max_rows = 16;
 /// Simdgroups a threadgroup's K split takes at most, times its 8-column blocks (they share the staging memory).
@@ -17,7 +17,7 @@ const max_per = 512;
 /// How a launch is cut: 8-column blocks a threadgroup (1 or 2) and simdgroups splitting K (a power of two).
 pub const Form = struct { nj: u32, sgs: u32 };
 
-const Args = extern struct { K: u32, N: u32, R: u32, groups: u32, per: u32, sgs: u32, xs: i64, ws: i64, ss: i64, ys: i64 };
+const Args = extern struct { K: u32, N: u32, R: u32, groups: u32, per: u32, sgs: u32, xs: i64, ws: i64, ss: i64, ys: i64, xrs: u32 = 0, yrs: u32 = 0 };
 
 pub const Pipelines = struct {
     /// [8-row tiles - 1][8-column blocks - 1][out f32, bf16]
@@ -73,12 +73,30 @@ pub fn fits(c: Call) bool {
     return valid(c, formOf(c.k, c.n));
 }
 
+var cached_tile_min: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+fn envTileMin() u32 {
+    const v = cached_tile_min.load(.monotonic);
+    if (v != 0) return v - 1;
+    // R43.3: default 6 for all cols >= 2048 so R=5 (solo DSpark 1+4 verify) keeps fused wf_rope_r5!
+    var parsed: u32 = 6;
+    if (std.c.getenv("TF_DSV41_FP8_TILE_MIN")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.fmt.parseInt(u32, s, 10)) |n| {
+            parsed = @max(2, @min(max_rows + 1, n));
+        } else |_| {}
+    }
+    cached_tile_min.store(parsed + 1, .monotonic);
+    return parsed;
+}
+
 /// Rows the decode forward takes this tile from for `launches` launches of a call (above max_rows: never).
 pub fn minRows(c: Call, launches: u32) u32 {
     const cols = c.n * launches;
     if (cols < 1024) return max_rows + 1; // the row kernel reads these weights faster at every row count
-    if (cols < 2048) return 7;
-    return if (c.k % 1024 == 0) 6 else 5; // wide K = 1280 and 2304 from 5 rows
+    const base = envTileMin();
+    if (cols < 2048) return @max(base + 1, 7);
+    return if (base <= 5 and c.k % 1024 == 0) 6 else base;
 }
 
 /// Whether the decode forward runs a call here (by its rows and columns only); a row's bits are the same either way.
@@ -96,7 +114,7 @@ pub fn encodeAs(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: R
     if (!fits(c) or b.n == 0) return error.BadFp8Shape;
     if (!valid(c, f)) return error.BadFp8Split;
     const groups = c.k / 32;
-    const args = Args{ .K = c.k, .N = c.n, .R = c.rows, .groups = groups, .per = padded(groups) / f.sgs, .sgs = f.sgs, .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys };
+    const args = Args{ .K = c.k, .N = c.n, .R = c.rows, .groups = groups, .per = padded(groups) / f.sgs, .sgs = f.sgs, .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys, .xrs = b.x_row_stride, .yrs = b.y_row_stride };
     e.setPipeline(p.p[if (c.rows > 8) 1 else 0][f.nj - 1][@backingInt(c.out)]);
     e.setBuffer(x.buf, x.off, 0);
     e.setBuffer(w.buf, w.off, 1);
@@ -114,7 +132,7 @@ test "the tile's form covers every release shape within its tree" {
     }
     try std.testing.expect(!takes(.{ .k = 5120, .n = 1280, .rows = 6 }, 1) and takes(.{ .k = 5120, .n = 1280, .rows = 7 }, 1));
     try std.testing.expect(!takes(.{ .k = 5120, .n = 512, .rows = 16 }, 1) and fits(.{ .k = 5120, .n = 64, .rows = 1 }));
-    try std.testing.expect(takes(.{ .k = 1280, .n = 4096, .rows = 5 }, 1) and !takes(.{ .k = 4096, .n = 1024, .rows = 5 }, 8));
+    try std.testing.expect(!takes(.{ .k = 1280, .n = 4096, .rows = 5 }, 1) and takes(.{ .k = 1280, .n = 4096, .rows = 6 }, 1) and !takes(.{ .k = 4096, .n = 1024, .rows = 5 }, 8));
     try std.testing.expect(!fits(.{ .k = 5120, .n = 64, .rows = 17 }));
     try std.testing.expect(!valid(.{ .k = 5120, .n = 64, .rows = 2 }, .{ .nj = 2, .sgs = 16 }));
 }

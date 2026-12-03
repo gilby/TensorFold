@@ -377,6 +377,8 @@ pub const glm_draft_accept = @embedFile("glm_draft_accept.metal");
 pub const glm_draft_follow = @embedFile("glm_draft_follow.metal");
 /// GLM-5.3-Flash's TFQ3 (2D-AffineCoset/half4) decode and prefill kernels.
 pub const glm_tfq3 = @import("glm_tfq3/sources.zig");
+/// SIOQ v5 Metal 4.1 kernels (ring128 lane trellis, L0 native FP8/MXFP4/NVFP4, P3 SWAR INT8, KV sysk).
+pub const sioq = @import("sioq/sources.zig");
 
 /// The shared source owner; family modules expose these texts through a named import.
 pub const inkling2 = @import("inkling2_sources.zig");

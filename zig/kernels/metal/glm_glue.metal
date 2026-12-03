@@ -192,6 +192,39 @@ kernel void glm_absorb(const device uint32_t* w [[buffer(0)]], const device bflo
     for (int k = 0; k < 32; k++) yp[k] = static_cast<bfloat>(result[k]);
 }
 
+// The absorb q_nope [b, 256] @ W_k[h] [256, 512] for 8-bit/64 kv_b.
+kernel void glm_absorb_q8(const device uint32_t* w [[buffer(0)]], const device bfloat* scales [[buffer(1)]],
+                          const device bfloat* biases [[buffer(2)]], const device bfloat* x [[buffer(3)]],
+                          device bfloat* y [[buffer(4)]], constant uint& q_stride [[buffer(5)]],
+                          constant uint& heads [[buffer(6)]], uint3 tid [[threadgroup_position_in_grid]],
+                          uint simd_gid [[simdgroup_index_in_threadgroup]], uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int K = 256, N = 512, ROWS_PER_HEAD = 512, NW = N / 4, NG = N / 64;
+  const int HEADS = int(heads), b = int(tid.z), h = b % HEADS;
+  const int out_col = 32 * (int(tid.y) * 2 + int(simd_gid));
+  const device uint32_t* ws = w + size_t(h * ROWS_PER_HEAD) * NW + out_col / 4 + simd_lid * NW;
+  const device bfloat* sc = scales + size_t(h * ROWS_PER_HEAD) * NG + out_col / 64 + simd_lid * NG;
+  const device bfloat* bi = biases + size_t(h * ROWS_PER_HEAD) * NG + out_col / 64 + simd_lid * NG;
+  const device bfloat* xp = x + size_t(b / HEADS) * q_stride + size_t(h) * K + simd_lid;
+  device bfloat* yp = y + size_t(b) * N + out_col;
+  float result[32] = {0};
+  for (int i = 0; i < K; i += 32) {
+    const float xl = *xp;
+    const float scale = *sc;
+    const float bias = *bi;
+    uint32_t wl[8];
+    for (int j = 0; j < 8; j++) wl[j] = ws[j];
+    const thread uint8_t* wb = (const thread uint8_t*)wl;
+    for (int j = 0; j < 32; j++) result[j] += xl * (scale * float(wb[j]) + bias);
+    xp += 32;
+    sc += 32 * NG;
+    bi += 32 * NG;
+    ws += 32 * NW;
+  }
+  for (int k = 0; k < 32; k++) result[k] = simd_sum(result[k]);
+  if (simd_lid == 0)
+    for (int k = 0; k < 32; k++) yp[k] = static_cast<bfloat>(result[k]);
+}
+
 // The unabsorb latent [b, 512] -> values [b, 256] (kv_b's value rows) in qmv_fast's 4-bit sum order, batched by head.
 inline float glm_load16(const device bfloat* x, thread float* xt) {
   float sum = 0.0f;

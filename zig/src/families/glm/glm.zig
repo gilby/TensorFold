@@ -21,6 +21,7 @@ pub const affine = @import("affine.zig");
 pub const quant = @import("quant.zig");
 pub const wide = @import("wide.zig");
 pub const tfq3 = @import("tfq3.zig");
+pub const sioq = @import("sioq.zig");
 pub const load_plan = @import("load_plan.zig");
 pub const mm_groups = @import("mm_groups.zig");
 pub const vision = @import("vision.zig");
@@ -77,6 +78,7 @@ test {
     _ = @import("weights_test.zig");
     _ = @import("weights_fix.zig");
     _ = @import("wide.zig");
+    _ = sioq;
     _ = vision;
     _ = image;
     _ = video;

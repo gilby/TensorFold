@@ -21,9 +21,18 @@ pub const Target = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    pub const BatchPrompt = struct {
+        slot: u32,
+        ids: []const u32,
+        sampling: ?lanes.Sampling,
+        draw: u64,
+    };
+
     pub const VTable = struct {
         /// Run the prompt into the slot's state; the keyed choice after its last row (drawn at `draw`).
         prefill: *const fn (ptr: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32,
+        /// Batched multi-slot prefill over several short text prompts in one forward pass.
+        prefill_many: ?*const fn (ptr: *anyopaque, items: []const BatchPrompt, firsts: []u32) anyerror!bool = null,
         /// One forward over every segment into `choices[i][r]`; rows stay until `keep` (never kept: all rows stay).
         window: *const fn (ptr: *anyopaque, segments: []const Segment, choices: [][]u32) anyerror!void,
         /// Keep the listed rows of the slot's last window (a parent chain); pool, SWA, carries roll back.
@@ -157,6 +166,9 @@ pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: dspark.Para
 /// One slot's pass results: `block` drafts and confidences; for trees also candidates and pre-Markov base logits.
 pub const Proposal = struct { drafts: []u32, conf: []f32, cand: ?[]i32 = null, base: ?[]f32 = null };
 
+/// One slot's ingest request for batched multi-slot ingest (`Pass.ingestMany`).
+pub const IngestItem = struct { slot: u32, start: u64, taps: Taps, rows: []const u32 };
+
 pub const Pass = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -164,6 +176,8 @@ pub const Pass = struct {
     pub const VTable = struct {
         /// Committed rows into the slot's context rings: `taps` rows `rows[i]` land at positions start + i.
         ingest: *const fn (ptr: *anyopaque, slot: u32, start: u64, taps: Taps, rows: []const u32) anyerror!void,
+        /// R35.1: Batched multi-slot ingest in one command buffer (null: falls back to per-item `ingest`).
+        ingest_many: ?*const fn (ptr: *anyopaque, items: []const IngestItem) anyerror!void = null,
         /// One pass over every ask (one launch a block over all slots); results into `out`.
         propose: *const fn (ptr: *anyopaque, asks: []const Ask, out: []Proposal) anyerror!void,
         /// A new request on the slot: its context restarts at position 0.
@@ -180,6 +194,12 @@ pub const Pass = struct {
 
     pub fn ingest(p: Pass, slot: u32, start: u64, taps: Taps, rows: []const u32) !void {
         return p.vtable.ingest(p.ptr, slot, start, taps, rows);
+    }
+    pub fn ingestMany(p: Pass, items: []const IngestItem) !void {
+        if (items.len == 0) return;
+        if (items.len == 1) return p.ingest(items[0].slot, items[0].start, items[0].taps, items[0].rows);
+        if (p.vtable.ingest_many) |f| return f(p.ptr, items);
+        for (items) |it| try p.ingest(it.slot, it.start, it.taps, it.rows);
     }
     pub fn propose(p: Pass, asks: []const Ask, out: []Proposal) !void {
         return p.vtable.propose(p.ptr, asks, out);

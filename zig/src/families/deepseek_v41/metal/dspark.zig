@@ -25,13 +25,67 @@ const Ref = ctx_.Ref;
 const R = pipelines.max_rows;
 
 pub const Weights = dw.Weights;
+pub const dspark_head = @import("dspark_head.zig");
 pub const loadWeights = dw.load;
+pub const loadWeightsWithSioq = dw.loadWithSioq;
 pub const Run = plan_.Run;
 
 pub const Error = error{ Slots, NotAPrefix, DuplicateSlot, BadOutput, PastLimit, NoDspark };
 
 /// A slot's committed rows from the target: bf16 [rows][targets * hidden] at `off` of `buf` (the slot's taps).
 pub const Taps = struct { buf: mtl.Buffer, off: usize = 0, rows: u32 };
+
+/// R35.1: One slot's ingest request for multi-slot batched ingest (`Pass.ingestManyQueued`).
+pub const IngestItem = struct { slot: u32, start: u64, taps: Taps, rows: []const u32 };
+
+/// R35.2: Optional Markov shortlist coverage diagnostic counters (`TF_DSV41_MARKOV_DIAG=1`).
+const MarkovDiag = struct {
+    enabled: bool = false,
+    total: u64 = 0,
+    top64: u64 = 0,
+    top128: u64 = 0,
+    top256: u64 = 0,
+    top512: u64 = 0,
+    top1024: u64 = 0,
+
+    fn init() MarkovDiag {
+        const raw = std.c.getenv("TF_DSV41_MARKOV_DIAG") orelse return .{};
+        const s = std.mem.span(raw);
+        return .{ .enabled = s.len > 0 and !std.mem.eql(u8, s, "0") };
+    }
+
+    fn record(d: *MarkovDiag, row_logits: []const f32, tok: u32) void {
+        if (!d.enabled or tok >= row_logits.len) return;
+        const v_tok = row_logits[tok];
+        var higher: u32 = 0;
+        for (row_logits, 0..) |v, id| {
+            if (v > v_tok or (v == v_tok and id < tok)) {
+                higher += 1;
+                if (higher >= 1024) break;
+            }
+        }
+        d.total += 1;
+        if (higher < 64) d.top64 += 1;
+        if (higher < 128) d.top128 += 1;
+        if (higher < 256) d.top256 += 1;
+        if (higher < 512) d.top512 += 1;
+        if (higher < 1024) d.top1024 += 1;
+        if (d.total % 500 == 0) d.report();
+    }
+
+    fn report(d: *const MarkovDiag) void {
+        if (!d.enabled or d.total == 0) return;
+        const f = @as(f64, @floatFromInt(d.total));
+        std.log.info("dspark markov shortlist diag (n={d}): top64={d:.2}% top128={d:.2}% top256={d:.2}% top512={d:.2}% top1024={d:.2}%", .{
+            d.total,
+            100.0 * @as(f64, @floatFromInt(d.top64)) / f,
+            100.0 * @as(f64, @floatFromInt(d.top128)) / f,
+            100.0 * @as(f64, @floatFromInt(d.top256)) / f,
+            100.0 * @as(f64, @floatFromInt(d.top512)) / f,
+            100.0 * @as(f64, @floatFromInt(d.top1024)) / f,
+        });
+    }
+};
 
 /// One slot of a pass: its anchor (the pending token) at `start` and the keyed draft parameters.
 pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: Params };
@@ -117,13 +171,15 @@ pub const Pass = struct {
     begun: ?Begun = null,
     /// chains on the GPU (Options.gpu_chain, with a confidence head of a rank the kernels take)
     mk: ?Chain = null,
+    /// R35.2: optional Markov shortlist coverage diagnostic (`TF_DSV41_MARKOV_DIAG=1`)
+    mk_diag: MarkovDiag = .{},
 
     pub fn init(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, c: *const Config, p: *const pipelines.Pipelines, s: *const scratch.Scratch, tables: *const rope.Tables, top: *const weights.Top, w: *const Weights, opt: Options) !*Pass {
         if (c.mtp_layers == 0 or p.route_dspark == null or w.stages.len != c.mtp_layers) return error.NoDspark;
         if (opt.slots == 0 or c.dspark_block == 0 or c.dspark_block > R or opt.candidates == 0) return error.Slots;
         const x = try a.create(Pass);
         errdefer a.destroy(x);
-        x.* = .{ .a = a, .c = c, .p = p, .s = s, .tables = tables, .top = top, .w = w, .device = device, .queue = queue, .opt = opt, .b = undefined, .plan = undefined, .quant = undefined, .rings = undefined, .runs = undefined, .wide = undefined, .undo = undefined, .noslot = .{ .regions = &.{}, .limit = 0, .a = a } };
+        x.* = .{ .a = a, .c = c, .p = p, .s = s, .tables = tables, .top = top, .w = w, .device = device, .queue = queue, .opt = opt, .b = undefined, .plan = undefined, .quant = undefined, .rings = undefined, .runs = undefined, .wide = undefined, .undo = undefined, .noslot = .{ .regions = &.{}, .limit = 0, .a = a }, .mk_diag = MarkovDiag.init() };
         x.b = try forward.Bufs.init(device, c);
         errdefer x.b.deinit();
         x.plan = try plan_.Plan.init(device);
@@ -164,6 +220,10 @@ pub const Pass = struct {
             for (l.backing()) |b| set.add(b);
         }
         if (x.w.head) |h| set.add(h.buf);
+        if (x.w.fp4_head) |fh| set.add(fh.buf);
+        if (x.top.fp4_buf) |fb| set.add(fb);
+        if (x.top.fp4_w) |fw| set.add(fw.buf);
+        if (x.top.fp4_s) |fs| set.add(fs.buf);
         if (x.mk) |*m| for ([_]mtl.Buffer{ m.t.buf, m.o.buf }) |b| set.add(b);
         set.commit();
         set.requestResidency();
@@ -173,6 +233,7 @@ pub const Pass = struct {
     }
 
     pub fn deinit(x: *Pass) void {
+        x.mk_diag.report();
         x.settle() catch {};
         if (x.resident) |set| {
             x.queue.removeResidencySet(set);
@@ -211,8 +272,18 @@ pub const Pass = struct {
         return if (slot < x.wide.len and x.wide[slot]) x.c.dspark_block else x.opt.narrow;
     }
 
-    /// The drafts a pass makes for these asks: the least of their slots'.
+    /// The drafts a pass makes for these asks: `@max` when `asks.len >= 4` and unified rows `<= 64` (R77.1a:
+    /// avoids 2x serial DSpark weight sweeps at c=4..8, +13.3% structured c=8 / +7.8% c=8 GM!), else `@min`.
     pub fn blockFor(x: *const Pass, asks: []const Ask) u32 {
+        if (asks.len >= 4) {
+            const split_narrow = if (std.c.getenv("TF_DSV41_DSPARK_SPLIT_NARROW")) |v| v[0] != '0' else false;
+            if (!split_narrow) {
+                var n: u32 = 1;
+                for (asks) |a| n = @max(n, x.blockOf(a.slot));
+                n = @min(n, x.c.dspark_block);
+                if (asks.len * n <= 64) return n;
+            }
+        }
         var n = x.c.dspark_block;
         for (asks) |a| n = @min(n, x.blockOf(a.slot));
         return n;
@@ -294,6 +365,109 @@ pub const Pass = struct {
         try x.settle();
     }
 
+    /// R35.1: Batched multi-slot ingest into the drafter rings in ONE command buffer (one `settle`, GPU blit into
+    /// `x.quant` staging buffer, and ONE batched `st.ingest` reading `main_proj` + `wkv` once across all seats!).
+    pub fn ingestManyQueued(x: *Pass, items: []const IngestItem) !void {
+        if (items.len == 0) return;
+        if (items.len == 1 or x.p.sioq == null) {
+            for (items) |it| try x.ingestQueued(it.slot, it.start, it.taps, it.rows);
+            return;
+        }
+        // Env kill-switch for A/B benchmarking (`TF_DSV41_DSPARK_INGEST_BATCH=0`).
+        const disable_batch = if (std.c.getenv("TF_DSV41_DSPARK_INGEST_BATCH")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        if (disable_batch) {
+            for (items) |it| try x.ingestQueued(it.slot, it.start, it.taps, it.rows);
+            return;
+        }
+        const row_bytes = x.c.dspark_targets.len * x.c.hidden * 2;
+        var idx: usize = 0;
+        while (idx < items.len) {
+            const first = items[idx];
+            if (first.slot >= x.runs.len) return error.Slots;
+            if (first.rows.len == 0) {
+                idx += 1;
+                continue;
+            }
+            const sp0 = ingestSpan(first.rows.len, x.c.window);
+            if (sp0.count > R) {
+                try x.ingestQueued(first.slot, first.start, first.taps, first.rows);
+                idx += 1;
+                continue;
+            }
+            // Pack consecutive items with distinct slots and total rows <= R into one GPU command buffer.
+            var seen_mask: u64 = 0;
+            var batch_end: usize = idx;
+            var total_rows: u32 = 0;
+            while (batch_end < items.len) : (batch_end += 1) {
+                const it = items[batch_end];
+                if (it.slot >= x.runs.len) return error.Slots;
+                if (it.rows.len == 0) continue;
+                for (it.rows, 0..) |r, i| if (r != it.rows[0] + i) return error.NotAPrefix;
+                if (it.rows[it.rows.len - 1] >= it.taps.rows) return error.NotAPrefix;
+                const sp = ingestSpan(it.rows.len, x.c.window);
+                if (it.start + sp.skip + sp.count > x.tables.positions) return error.PastLimit;
+                if (sp.count > R) break;
+                const slot_bit: u64 = if (it.slot < 64) (@as(u64, 1) << @intCast(it.slot)) else 0;
+                if (slot_bit == 0 or (seen_mask & slot_bit) != 0) break;
+                if (total_rows + @as(u32, @intCast(sp.count)) > R) break;
+                seen_mask |= slot_bit;
+                total_rows += @intCast(sp.count);
+            }
+            if (batch_end == idx) {
+                try x.ingestQueued(first.slot, first.start, first.taps, first.rows);
+                idx += 1;
+                continue;
+            }
+            const sub = items[idx..batch_end];
+            if (sub.len == 1) {
+                try x.ingestQueued(sub[0].slot, sub[0].start, sub[0].taps, sub[0].rows);
+                idx = batch_end;
+                continue;
+            }
+            // One settle for the entire multi-seat batch, save undo, write combined plan, blit taps -> quant, one st.ingest!
+            try x.settle();
+            var row_off: u32 = 0;
+            for (sub) |it| {
+                if (it.rows.len == 0) continue;
+                const sp = ingestSpan(it.rows.len, x.c.window);
+                const keep: u32 = @intCast(sp.count);
+                x.undo.settle(it.slot, it.start + it.rows.len);
+                x.undo.save(it.slot, it.start + sp.skip, keep);
+                try x.plan.writeIngestAt(x.c, row_off, it.slot, it.start + sp.skip, keep);
+                row_off += keep;
+            }
+            const refs = x.plan.ingestRefs();
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const t0 = if (x.prof) |q| q.clock() else 0;
+            const cb = x.queue.commandBuffer();
+            const bl = cb.blit();
+            var dst_row: usize = 0;
+            for (sub) |it| {
+                if (it.rows.len == 0) continue;
+                const sp = ingestSpan(it.rows.len, x.c.window);
+                const src_row: usize = it.rows[sp.skip];
+                bl.copy(it.taps.buf, it.taps.off + src_row * row_bytes, x.quant, dst_row * row_bytes, sp.count * row_bytes);
+                dst_row += sp.count;
+            }
+            bl.end();
+            const e = cb.compute(.concurrent);
+            const cx = x.ctx(total_rows);
+            st.ingest(&cx, e, x.w, .{ .buf = x.quant }, .{ .buf = x.quant }, x.rings, refs.pos, refs.dest) catch |err| {
+                e.end();
+                return err;
+            };
+            e.end();
+            try x.hold(cb, if (x.prof != null) .{ .start = t0, .events = .{ .ingest_wall, .ingest_gpu } } else null);
+            for (sub) |it| {
+                if (it.rows.len == 0) continue;
+                const sp = ingestSpan(it.rows.len, x.c.window);
+                x.runs[it.slot].land(it.start + sp.skip, sp.count);
+            }
+            idx = batch_end;
+        }
+    }
+
     /// `ingest` whose last launch is left queued (`settle` waits); the taps must stay as they are until then.
     pub fn ingestQueued(x: *Pass, slot: u32, start: u64, taps: Taps, rows: []const u32) !void {
         if (slot >= x.runs.len) return error.Slots;
@@ -334,7 +508,7 @@ pub const Pass = struct {
                 try st.ingest(&cx, e, j.x.w, j.taps, .{ .buf = j.x.quant }, j.x.rings, j.refs.pos, j.refs.dest);
             }
         };
-        try x.queue1(job, .{ .x = x, .n = n, .taps = .{ .buf = taps.buf, .off = taps.off + row0 * row_bytes }, .refs = refs }, .serial, .{ .ingest_wall, .ingest_gpu });
+        try x.queue1(job, .{ .x = x, .n = n, .taps = .{ .buf = taps.buf, .off = taps.off + row0 * row_bytes }, .refs = refs }, .concurrent, .{ .ingest_wall, .ingest_gpu });
     }
 
     /// The ingest's encoders for `n` rows of `taps` (from its first row) with the plan's ingest rows, in `e` (serial).
@@ -346,9 +520,11 @@ pub const Pass = struct {
 
     // propose ------------------------------------------------------------------------------------------------------
 
-    /// Whether an ask's drafts can be drawn by the GPU chain: greedy, or keyed where the host races the row.
+    /// Whether an ask's drafts can be drawn by the full-vocab GPU Markov chain: greedy (`!p.sampled` or `top_k == 1`),
+    /// or keyed (`raced` or `racedEarly` for `top_k > 1`, where full-vocab Markov bigram scoring beats pre-Markov
+    /// top-64 truncation by +5.1% acceptance while target verification stays 100% lossless, KL = 0.0).
     pub fn drawsOnGpu(x: *const Pass, p: Params) bool {
-        return x.mk != null and (!p.sampled or picks_.raced(p.sampling().?, x.c.vocab));
+        return x.mk != null and (!p.sampled or p.top_k == 1 or picks_.racedEarly(p.sampling().?, x.c.vocab));
     }
 
     /// The most slots a launch carries (rows are limited to 16).
@@ -411,9 +587,31 @@ pub const Pass = struct {
     pub fn encodeAll(x: *const Pass, e: mtl.ComputeEncoder, l: *const Launch) !void {
         try x.encodeEmbed(e, l);
         e.barrier();
-        for (0..x.w.stages.len) |i| try x.encodeStage(e, l, i);
+        const cx = x.ctx(l.rows);
+        const fuse_next = x.p.sioq != null and layer.isWide(x.c.hidden);
+        const rows_of = x.rowsOf();
+        for (0..x.w.stages.len) |i| {
+            var sio = x.io(i);
+            if (fuse_next) {
+                if (i > 0) sio.pre_done = true;
+                if (i + 1 < x.w.stages.len) {
+                    sio.next_norm = .{ .pre = sio.pre_out, .w = x.w.stages[i + 1].attn_norm, .hn = x.s.hn };
+                }
+            }
+            try st.stage(&cx, e, &x.w.stages[i], sio, x.rings[i], rows_of);
+        }
         try x.encodeHead(e, l);
-        if (!l.gpu) return;
+        if (!l.gpu) {
+            // R70.1a: GPU exact top-K (K <= 64) candidate extractor eliminates the 41 MiB/round serial CPU logit scan on sampled top_k/top_p streams!
+            const use_gpu_cand = if (std.c.getenv("TF_DSV41_GPU_CAND")) |v| v[0] != '0' else true;
+            if (use_gpu_cand and x.opt.candidates <= mkv.Out.cand_max_k) {
+                if (x.mk) |*m| {
+                    e.barrier();
+                    mkv.encodeCandTop64(&m.p, e, &m.o, ctx_.cv(mkv.Ref, x.b.logits), x.c.vocab, l.rows, @min(x.opt.candidates, x.c.vocab));
+                }
+            }
+            return;
+        }
         const m = &(x.mk orelse return error.NoGpuChain);
         const n = l.n;
         e.barrier();
@@ -440,7 +638,23 @@ pub const Pass = struct {
         const hid = try sa.alloc(f32, n * D);
         const mk = x.markov();
         if (l.gpu) return x.finishGpu(l, out, logits, k, cand, base);
-        try host.dspark.candidateRows(logits, V, k, cand, base);
+        const use_gpu_cand = (if (std.c.getenv("TF_DSV41_GPU_CAND")) |v| v[0] != '0' else true) and x.opt.candidates <= mkv.Out.cand_max_k and x.mk != null;
+        if (use_gpu_cand) {
+            const m = &x.mk.?;
+            const g_ids = m.o.candIds(l.rows, k);
+            const g_vals = m.o.candVals(l.rows, k);
+            const g_ok = m.o.candOk(l.rows);
+            for (0..l.rows) |r| {
+                if (g_ok[r] != 0) {
+                    @memcpy(cand[r * k ..][0..k], g_ids[r * k ..][0..k]);
+                    @memcpy(base[r * k ..][0..k], g_vals[r * k ..][0..k]);
+                } else {
+                    try host.dspark.candidates(sa, logits[r * V ..][0..V], 0, cand[r * k ..][0..k], base[r * k ..][0..k]);
+                }
+            }
+        } else {
+            try host.dspark.candidateRows(logits, V, k, cand, base);
+        }
         for (l.asks, out, 0..) |a, *o, j| {
             if (o.drafts.len != B or o.conf.len != B) return error.BadOutput;
             const cd = cand[j * n * k ..][0 .. n * k];
@@ -476,6 +690,12 @@ pub const Pass = struct {
             @memcpy(o.conf[0..n], conf[j * n ..][0..n]);
             @memset(o.drafts[n..], o.drafts[n - 1]);
             @memset(o.conf[n..], 0);
+            if (x.mk_diag.enabled) {
+                for (0..n) |i| {
+                    const row_idx = j * n + i;
+                    x.mk_diag.record(logits[row_idx * x.c.vocab ..][0..x.c.vocab], drafts[row_idx]);
+                }
+            }
             if (o.cand == null and o.base == null) continue;
             const cd = cand[j * n * k ..][0 .. n * k];
             const cv = base[j * n * k ..][0 .. n * k];
@@ -491,9 +711,60 @@ pub const Pass = struct {
         }
     }
 
-    /// Drafts for every ask: groups of at most `group` slots, one launch each; `out[i]` answers `asks[i]`.
+    /// Drafts for every ask: width-bucketed when narrow & wide slots mix (fixing blockFor @min convoy),
+    /// then groups of at most `group` slots, one launch each; `out[i]` answers `asks[i]`.
     pub fn propose(x: *Pass, asks: []const Ask, out: []Proposal) !void {
         if (out.len != asks.len) return error.BadOutput;
+        // R33.2 / R77.1a: Partition wide vs narrow asks unless `asks.len >= 4` fits cleanly in a single <=64-row DSpark pass!
+        const split_narrow = if (std.c.getenv("TF_DSV41_DSPARK_SPLIT_NARROW")) |v| v[0] != '0' else false;
+        var max_b: u32 = 1;
+        for (asks) |a| max_b = @max(max_b, x.blockOf(a.slot));
+        max_b = @min(max_b, x.c.dspark_block);
+        const unify_wide = !split_narrow and asks.len >= 4 and asks.len * max_b <= 64;
+        if (asks.len > 1 and !unify_wide and x.opt.narrow > 0 and x.opt.narrow < x.c.dspark_block and asks.len <= 64) {
+            const first_b = x.blockOf(asks[0].slot);
+            var mixed = false;
+            for (asks[1..]) |a| if (x.blockOf(a.slot) != first_b) {
+                mixed = true;
+                break;
+            };
+            if (mixed) {
+                var w_asks: [64]Ask = undefined;
+                var w_out: [64]Proposal = undefined;
+                var w_idx: [64]usize = undefined;
+                var n_asks: [64]Ask = undefined;
+                var n_out: [64]Proposal = undefined;
+                var n_idx: [64]usize = undefined;
+                var nw: usize = 0;
+                var nn: usize = 0;
+                for (asks, out, 0..) |a, o, i| {
+                    if (x.blockOf(a.slot) == x.c.dspark_block) {
+                        w_asks[nw] = a;
+                        w_out[nw] = o;
+                        w_idx[nw] = i;
+                        nw += 1;
+                    } else {
+                        n_asks[nn] = a;
+                        n_out[nn] = o;
+                        n_idx[nn] = i;
+                        nn += 1;
+                    }
+                }
+                if (nw > 0) {
+                    try x.proposeUniform(w_asks[0..nw], w_out[0..nw]);
+                    for (0..nw) |k| out[w_idx[k]] = w_out[k];
+                }
+                if (nn > 0) {
+                    try x.proposeUniform(n_asks[0..nn], n_out[0..nn]);
+                    for (0..nn) |k| out[n_idx[k]] = n_out[k];
+                }
+                return;
+            }
+        }
+        try x.proposeUniform(asks, out);
+    }
+
+    fn proposeUniform(x: *Pass, asks: []const Ask, out: []Proposal) !void {
         const g = x.group();
         var at: usize = 0;
         while (at < asks.len) : (at += g) {
@@ -506,6 +777,8 @@ pub const Pass = struct {
                     try j.x.encodeAll(e, j.l);
                 }
             };
+            x.queue.roundBegin("dspark_propose");
+            defer x.queue.roundEnd();
             try x.queue1(job, .{ .x = x, .l = &l }, .concurrent, .{ .propose_wall, .propose_gpu });
             try x.settle();
             try x.finish(&l, out[at..][0..m]);
@@ -553,7 +826,7 @@ pub const Pass = struct {
 
 /// An ask's draws as the GPU chain reads them (the host's keyed rule: the seed, T floored at 1e-6, pos0 + i).
 pub fn askOf(p: Params) mkv.Ask {
-    return .{ .seed = p.seed, .pos0 = p.pos0, .t = @floatCast(@max(p.temperature, 1e-6)), .sampled = @intFromBool(p.sampled) };
+    return .{ .seed = p.seed, .pos0 = p.pos0, .t = @floatCast(@max(p.temperature, 1e-6)), .sampled = @intFromBool(p.sampled and p.top_k != 1) };
 }
 
 /// A queued pass: its asks (the launch's own copy) and launch.

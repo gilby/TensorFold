@@ -5,6 +5,8 @@ const host = @import("dsv41");
 const pipelines = @import("pipelines.zig");
 const model_weights = @import("model_weights.zig");
 const dspark = @import("dspark.zig");
+const dspark_gguf = @import("dspark_gguf.zig");
+const dfly2 = @import("dfly2.zig");
 const rope = @import("rope.zig");
 const scratch = @import("scratch.zig");
 const forward = @import("forward.zig");
@@ -16,6 +18,10 @@ const vw = @import("vision_weights.zig");
 const pool = @import("pool.zig");
 const pool_bufs = @import("pool_bufs.zig");
 const kv = @import("kv.zig");
+const sioq_weights = @import("sioq_weights.zig");
+const tfq5_dsv41 = @import("tfq5_dsv41.zig");
+const fitq_dsv41 = @import("fitq_dsv41.zig");
+const sioq_engram = @import("sioq_engram.zig");
 
 const Config = host.config.Config;
 const eh = host.engram_host;
@@ -34,6 +40,7 @@ pub const Options = struct {
     /// positions a slot holds (null: 262,144, at most the checkpoint's)
     context: ?u64 = null,
     drafts: bool = true,
+    drafter: ?[]const u8 = null,
     cache_bytes: u64 = 4 << 30,
     /// a checkpoint of the release's format at other shapes (TF_DSV41_SMALL=1: the smoke test's tiny model)
     small: bool = false,
@@ -45,6 +52,10 @@ pub const Options = struct {
     steps: bool = false,
     /// --decode-share (serve.Options.decode_share)
     decode_share: ?f64 = null,
+    /// engine default decode share (arms cap only past Share.default_arm_rows = 32,768 rows)
+    default_decode_share: ?f64 = null,
+    /// --prompt-precision int8 (Class C opt-in A8 INT8 NAX prefill)
+    prompt_int8: bool = false,
     /// --vision: load the checkpoint's image tower (its tensors read beside the backbone)
     vision: bool = false,
     /// a request's image tokens in all, and its images (--vision-image-tokens, --vision-max-images)
@@ -73,12 +84,14 @@ pub const Boot = struct {
     p: pipelines.Pipelines,
     w: *model_weights.Model,
     ds: ?dspark.Weights = null,
+    dfly: ?dfly2.Weights = null,
     tables: rope.Tables,
     s: scratch.Scratch,
     map_bytes: []align(4) u8 = &.{},
     lbuf: [eh.max_layers]u32 = undefined,
     eng: eh.Host = undefined,
     rows: ?*er.Rows = null,
+    sioq_engram_src: ?*sioq_engram.TansEngramSource = null,
     kit: ?vision.Kit = null,
     vw: ?vw.Weights = null,
 
@@ -88,14 +101,38 @@ pub const Boot = struct {
         errdefer a.destroy(b);
         b.a = a;
         b.ds = null;
+        b.dfly = null;
         b.map_bytes = &.{};
         b.rows = null;
+        b.sioq_engram_src = null;
         b.kit = null;
         b.vw = null;
         b.c = try readConfig(a, io, dir, o.small);
         const c = &b.c;
-        const blocks = try blocksOf(c.dspark_block);
-        c.dspark_block = blocks.wide;
+        const has_sioq_pack = c.format == .sioq5 or sioq_weights.Pack.hasPack(dir);
+        const has_tfq5_pack = !has_sioq_pack and (c.format == .tfq5 or tfq5_dsv41.Pack.hasPack(dir));
+        const has_fitq_pack = !has_sioq_pack and !has_tfq5_pack and (c.format == .fitq or fitq_dsv41.Pack.hasPack(dir));
+        if (has_sioq_pack) {
+            c.format = .sioq5;
+        } else if (has_tfq5_pack) {
+            c.format = .tfq5;
+        } else if (has_fitq_pack) {
+            c.format = .fitq;
+        }
+        const has_ext_pack = has_sioq_pack or has_tfq5_pack or has_fitq_pack;
+        const env_drafter: ?[]const u8 = blk: {
+            if (std.c.getenv("TF_DSV41_DRAFTER") orelse std.c.getenv("TF_DSV41_DSPARK_GGUF")) |raw| {
+                const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (trimmed.len > 0) break :blk trimmed;
+            }
+            break :blk null;
+        };
+        const drafter_path = o.drafter orelse env_drafter;
+        const use_dfly = if (o.drafts) if (drafter_path) |dp| dfly2.isDflyDir(a, io, dp) else false else false;
+        const raw_blocks = try blocksOf(c.dspark_block);
+        const wide_block: u32 = if (use_dfly) dfly2.draft_tokens else raw_blocks.wide;
+        const narrow_block: u32 = if (use_dfly) 0 else raw_blocks.narrow;
+        c.dspark_block = wide_block;
         const context: u32 = @intCast(@min(o.context orelse 262144, c.rope.max_positions));
         var why: []const u8 = pool.name;
         var why_buf: [320]u8 = undefined;
@@ -110,13 +147,64 @@ pub const Boot = struct {
         errdefer b.queue.deinit();
         b.p = try pipelines.Pipelines.load(a, b.device, c);
         errdefer b.p.deinit();
+        if (b.p.sioq) |*nx| {
+            if (o.prompt_int8) {
+                if (nx.has_nax) {
+                    nx.prefill_a8 = true;
+                } else {
+                    std.log.warn("dsv41 metal: --prompt-precision int8 requires Apple M5+ NAX; ignoring on Metal 3.2 GPU", .{});
+                }
+            }
+            if (nx.prefill_a8) std.log.info("dsv41 metal: opt-in A8 INT8 NAX prefill enabled (--prompt-precision int8 / TF_DSV41_PREFILL_MODE=a8)", .{});
+        }
         var pack = try host.pack.Pack.open(a, io, dir);
         defer pack.deinit();
-        b.w = try model_weights.Model.load(a, io, b.device, b.queue, &pack, c, null);
+        b.w = try model_weights.Model.loadWithSioq(a, io, b.device, b.queue, &pack, c, null, if (has_ext_pack) dir else null);
         errdefer b.w.deinit();
+        if (b.p.sioq) |*nx| {
+            if (!nx.has_nax) {
+                for (b.w.layers) |*lyr| {
+                    if (lyr.sioq) |*nl| {
+                        if (nl.hasShared()) {
+                            std.log.err("dsv41 metal: layer {d} stores shared experts in .sioq which currently requires Apple M5+ NAX", .{lyr.layer});
+                            return error.UnsupportedFormat;
+                        }
+                        if (nl.hasExperts() and !pipelines.sioq.canUseL0Fused(nl) and !nl.usesMixedBank()) {
+                            const w1 = nl.w1_experts.?;
+                            const is_trellis = (w1.tier == .trellis_ring128 or w1.tier == .trellis_open_seg);
+                            if (!is_trellis) {
+                                std.log.err("dsv41 metal: layer {d} uses unsupported SIOQ expert tier {s} on Metal 3.2 GPU", .{ lyr.layer, @tagName(w1.tier) });
+                                return error.UnsupportedFormat;
+                            }
+                        }
+                    }
+                }
+            }
+            if (nx.prefill_a8) try b.w.prepareA8(b.device, b.queue, nx);
+        }
         if (ps) |x| try fits(b.device, c, x, o.slots);
-        if (o.drafts and c.mtp_layers > 0) b.ds = try dspark.loadWeights(a, io, b.device, &pack, c);
+        const np_ptr: ?*const sioq_weights.Pack = if (b.w.sioq_pack) |*np| np else null;
+        if (use_dfly) {
+            if (b.p.sioq) |*nx| if (!nx.has_nax) {
+                std.log.err("dsv41 metal: DFly2 drafter requires Apple M5+ NAX (use DSpark MTP on M1-M4)", .{});
+                return error.UnsupportedFormat;
+            };
+            b.dfly = try dfly2.Weights.load(a, io, b.device, &pack, c, drafter_path.?);
+        } else if (o.drafts and c.mtp_layers > 0) {
+            if (drafter_path) |dp| {
+                if (std.mem.endsWith(u8, dp, ".gguf")) {
+                    b.ds = try dspark_gguf.load(a, io, b.device, &pack, c, dp);
+                } else {
+                    const sub_gguf = try std.fs.path.join(a, &.{ dp, "DeepSeek-V4.1-Flash-DSpark.gguf" });
+                    defer a.free(sub_gguf);
+                    b.ds = try dspark_gguf.load(a, io, b.device, &pack, c, sub_gguf);
+                }
+            } else {
+                b.ds = try dspark.loadWeightsWithSioq(a, io, b.device, &pack, c, np_ptr);
+            }
+        }
         errdefer if (b.ds) |*w| w.deinit();
+        errdefer if (b.dfly) |*w| w.deinit();
         try b.loadVision(io, dir, &pack, o);
         errdefer b.closeVision();
         b.tables = try rope.Tables.init(b.device, c, limit);
@@ -128,9 +216,51 @@ pub const Boot = struct {
         const r = b.w.report();
         var seat_buf: [256]u8 = undefined;
         const seats = pool.seatWords(&seat_buf, o.slots, limit, ps, pool_bufs.bytesPerBlock(c));
-        std.log.info("dsv41 metal: {d} layers, {d} shards ({d} MiB mapped, {d} MiB copied), {s}, DSpark {s}", .{ c.layers, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, if (b.ds != null) "on" else "off" });
+        const draft_tag: []const u8 = if (b.dfly != null) "DFly2 on" else if (b.ds != null) "DSpark on" else "drafts off";
+        std.log.info("dsv41 metal: {d} layers, {d} shards ({d} MiB mapped, {d} MiB copied), {s}, {s}", .{ c.layers, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, draft_tag });
         const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null };
-        return serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null }, .{ .slots = o.slots, .limit = limit, .drafts = o.drafts, .cache_bytes = o.cache_bytes, .steps = o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .pool = ps, .identity = try identity(a, io, dir, b.device, b.ds != null) });
+        const has_drafter = b.ds != null or b.dfly != null;
+        const big_ram: bool = blk_ram: {
+            var mem: u64 = 0;
+            var len: usize = @sizeOf(u64);
+            if (std.c.sysctlbyname("hw.memsize", &mem, &len, null, 0) == 0 and mem >= (384 * @as(u64, 1024 * 1024 * 1024))) {
+                break :blk_ram true;
+            }
+            break :blk_ram false;
+        };
+        // R40.2: 16K encoder pass on >=384 GiB hosts (4K attention/dense micro-slabs + 2x fewer MoE DRAM weight passes -> 3,236 @ 17K, 3,343 @ 33K!)
+        const default_chunk: u32 = if ((b.w.sioq_pack != null or b.w.tfq5_pack != null or b.w.fitq_pack != null) and big_ram) 16384 else 4096;
+        const pf_chunk_raw: u32 = blk: {
+            if (std.c.getenv("TF_DSV41_PF_PASS_SIZE") orelse std.c.getenv("TF_DSV41_PF_CHUNK")) |raw| {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (std.fmt.parseInt(u32, s, 10)) |v| {
+                    if (v >= 512) break :blk v;
+                } else |_| {}
+            }
+            break :blk default_chunk;
+        };
+        const pf_chunk: u32 = @max(512, @min(limit, pf_chunk_raw));
+        const pf_slab_raw: u32 = blk_sl: {
+            if (std.c.getenv("TF_DSV41_PF_SLAB")) |raw| {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (std.fmt.parseInt(u32, s, 10)) |v| {
+                    if (v >= 512) break :blk_sl v;
+                } else |_| {}
+            }
+            break :blk_sl 8192;
+        };
+        const pf_slab: u32 = @max(512, @min(pf_chunk, pf_slab_raw));
+        const default_seg: u32 = 30;
+        const pf_seg: u32 = blk_seg: {
+            if (std.c.getenv("TF_DSV41_PF_SEG")) |raw| {
+                const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (std.fmt.parseInt(u32, s, 10)) |v| {
+                    if (v <= 90) break :blk_seg v;
+                } else |_| {}
+            }
+            break :blk_seg default_seg;
+        };
+        return serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .dfly = if (b.dfly) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null }, .{ .slots = o.slots, .limit = limit, .drafts = o.drafts, .cache_bytes = o.cache_bytes, .prompt = .{ .chunk = pf_chunk, .slab = pf_slab, .seg = pf_seg }, .steps = o.steps, .decode_share = o.decode_share, .default_decode_share = o.default_decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = narrow_block, .round_prof = o.round_prof, .pool = ps, .identity = try identity(a, io, dir, b.device, has_drafter, drafter_path) });
     }
 
     /// The tower's kernels and weights, and each layer's image routing bias attached to the backbone's layers.
@@ -167,11 +297,13 @@ pub const Boot = struct {
         return if (n > checkpoint) .{ .wide = n, .narrow = checkpoint } else .{ .wide = n, .narrow = 0 };
     }
 
-    /// What a stored cost table is specific to: the chip, the config, the weight index and whether DSpark is loaded.
-    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool) !u64 {
+    /// What a stored cost table is specific to: the chip, the config, the weight index and which drafter is loaded.
+    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, drafter_path: ?[]const u8) !u64 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.span(device.name()));
         h.update(&.{@intFromBool(drafts)});
+        h.update("r21-clean");
+        if (drafter_path) |dp| h.update(dp);
         for ([_][]const u8{ "config.json", "model.safetensors.index.json" }) |name| {
             const path = try std.fs.path.join(a, &.{ dir, name });
             defer a.free(path);
@@ -215,6 +347,21 @@ pub const Boot = struct {
         };
         errdefer b.a.free(b.map_bytes);
         b.eng = try eh.Host.load(b.map_bytes, c.engram_heads, c.engram_pad, c.engram_vocab, &b.lbuf);
+        // SIOQ v5 tANS Engram: RAM-resident (512 GiB L0) or QD=8 NVMe F_NOCACHE (256 GiB P1)
+        if (b.w.sioq_pack) |*np| {
+            if (np.hasEngramTans(b.eng.layer_ids)) {
+                b.sioq_engram_src = try sioq_engram.TansEngramSource.openFromContainer(
+                    b.a,
+                    &np.container,
+                    np.dir,
+                    b.eng.layer_ids,
+                    np.plan.engram_mode,
+                    np.plan.nvme_qd,
+                );
+                std.log.info("dsv41 metal: SIOQ v0.5 tANS Engram ({s}, QD={d})", .{ @tagName(np.plan.engram_mode), np.plan.nvme_qd });
+                return .{ .a = b.a, .host = &b.eng, .source = b.sioq_engram_src.?.source(), .stats = &b.sioq_engram_src.?.stats };
+            }
+        }
         const rows_dir = try b.rowsDir(dir, o);
         defer b.a.free(rows_dir);
         // a boot that serves Engram layers proves the tables match the release: the manifest, headers, sampled rows
@@ -249,6 +396,8 @@ pub const Boot = struct {
     }
 
     fn closeEngram(b: *Boot) void {
+        if (b.sioq_engram_src) |s| s.close();
+        b.sioq_engram_src = null;
         if (b.rows) |r| r.close();
         b.rows = null;
         if (b.map_bytes.len > 0) b.a.free(b.map_bytes);
@@ -260,6 +409,7 @@ pub const Boot = struct {
         b.closeEngram();
         b.s.deinit();
         b.tables.deinit();
+        if (b.dfly) |*w| w.deinit();
         if (b.ds) |*w| w.deinit();
         b.closeVision();
         b.w.deinit();

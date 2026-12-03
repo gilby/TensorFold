@@ -59,6 +59,7 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
   if (tid == 0u && n > 0u) ((device uint*)s)[0] ^= 1u;
 #endif
   uint threshold = 0u, above = 0u, ties = 0u;
+  bool exact_bin = false;
   if (n > TF_K) {
     uint prefix = 0u, k = TF_K;
     for (uint pass = 0; pass < 3u; ++pass) {
@@ -84,12 +85,21 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const uint2 r = tf_topk512_pick(bins, k, sc, tid, lane, simd);
+      const uint bin_cnt = atomic_load_explicit(bins + r.x, memory_order_relaxed);
       prefix = (prefix << (pass == 2u ? 10u : 11u)) | r.x;
       k -= r.y;
       above += r.y;
+      if (TF_CTL == 0 && pass < 2u && bin_cnt == k) {
+        threshold = prefix << shift;
+        above = keep;
+        exact_bin = true;
+        break;
+      }
     }
-    threshold = prefix;
-    ties = atomic_load_explicit(bins + (prefix & 0x3ffu), memory_order_relaxed);
+    if (!exact_bin) {
+      threshold = prefix;
+      ties = atomic_load_explicit(bins + (prefix & 0x3ffu), memory_order_relaxed);
+    }
   }
   const uint wanted = keep - above; // keys equal to the threshold that make the set: the lowest indices
   const uint skip = TF_CTL == 2 ? ties - wanted : 0u;
@@ -97,8 +107,8 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
   for (uint base = 0; base < m && gt_run + min(eq_run, wanted) < keep; base += TF_TG) {
     const uint i = base + tid;
     const uint key = i < m ? tf_topk512_key(s[i]) : 0u;
-    const uint gt = (i < m && (n <= TF_K || key > threshold)) ? 1u : 0u;
-    const uint eq = (i < m && n > TF_K && key == threshold) ? 1u : 0u;
+    const uint gt = (i < m && (n <= TF_K || (exact_bin ? (key >= threshold) : (key > threshold)))) ? 1u : 0u;
+    const uint eq = (i < m && n > TF_K && !exact_bin && key == threshold) ? 1u : 0u;
     const uint packed = gt | (eq << 16);
     const uint ex = simd_prefix_exclusive_sum(packed);
     threadgroup uint* p = part + 32u * ((base / TF_TG) & 1u);

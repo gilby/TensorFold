@@ -10,6 +10,8 @@ const layout = @import("names.zig");
 const load_plan = @import("load_plan.zig");
 const fp8 = @import("fp8.zig");
 const tfq3 = @import("tfq3.zig");
+const sioq = @import("sioq.zig");
+const sioq_format = @import("sioq_format");
 
 pub const Width = quant.Width;
 
@@ -42,7 +44,7 @@ pub const Mla = struct {
 
 pub const Dense = struct { gate_up: Affine, down: Affine };
 
-pub const Moe = struct { router: Ref, bias: Ref, gate: Affine, up: Affine, down: Affine, sh_gate_up: Affine, sh_down: Affine, tfq3: ?tfq3.Layer = null };
+pub const Moe = struct { router: Ref, bias: Ref, gate: Affine, up: Affine, down: Affine, sh_gate_up: Affine, sh_down: Affine, tfq3: ?tfq3.Layer = null, sioq: ?sioq.Layer = null };
 
 pub const Layer = struct {
     hc: ?[2]Hc, // attention's and the MLP's hyper-connections (none on the MTP layer)
@@ -60,10 +62,13 @@ pub const Weights = struct {
     embed: Affine = undefined,
     head: Affine = undefined,
     draft_head: ?Affine = null, // layers.45.shared_head.head when stored (one Mac): the MTP drafts' own LM head
+    fp4_head: ?sioq.Fp4Head = null, // SLC-resident SIOQ FP4+FP16 certified head + fast draft head (buf owned by w.buffers)
     norm: Ref = undefined,
     buffers: std.ArrayList(mtl.Buffer) = .empty,
     tfq3_maps: std.ArrayList(tfq3.MappedShard) = .empty,
+    sioq_maps: std.ArrayList(sioq.MappedShard) = .empty,
     has_tfq3: bool = false,
+    has_sioq: bool = false,
     bytes: usize = 0,
     gpa: std.mem.Allocator,
 
@@ -72,6 +77,8 @@ pub const Weights = struct {
         w.buffers.deinit(w.gpa);
         for (w.tfq3_maps.items) |m| m.deinit();
         w.tfq3_maps.deinit(w.gpa);
+        for (w.sioq_maps.items) |m| m.deinit();
+        w.sioq_maps.deinit(w.gpa);
     }
 };
 
@@ -97,6 +104,7 @@ const Loader = struct {
     dry: bool = false, // plan and check only: no buffers, no reads
     widths: quant.Widths = undefined,
     tfq3_ctx: tfq3.LoadCtx = .{},
+    sioq_ctx: sioq.LoadCtx = .{},
     // the buffer being filled and its next free byte
     cur: ?mtl.Buffer = null,
     cur_len: usize = 0,
@@ -132,7 +140,7 @@ const Loader = struct {
     }
 
     /// A new buffer of `len` bytes that the next `take`s fill.
-    fn begin(l: *Loader, len: usize) !void {
+    pub fn begin(l: *Loader, len: usize) !void {
         const b: ?mtl.Buffer = if (l.dry) null else try l.device.buffer(@max(len, 16), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         if (b) |x| l.w.buffers.append(l.gpa, x) catch |err| {
             x.deinit();
@@ -258,19 +266,27 @@ const Loader = struct {
         var srcs: [affine.max_runs][3]Src = undefined;
         var ws: [affine.max_runs]Width = undefined;
         var pws: [affine.max_runs]?*const tfq3.NonMoeTensorMeta = @splat(null);
+        var nxs: [affine.max_runs]?*const sioq_format.TensorDesc = @splat(null);
         var any_pw = false;
+        var any_nx = false;
         var mixed_widths = false;
         for (parts, los, ns, alls, 0..) |p, lo, x, all, i| {
             var full: [240]u8 = undefined;
             const module = try std.fmt.bufPrint(&full, "{s}{s}", .{ base, p });
-            if (!try tfq3.matchPart(&l.tfq3_ctx, module, lo, x, all, k, &pws[i], &ws[i], &any_pw)) {
+            if (try sioq.matchPart(&l.sioq_ctx, module, lo, x, all, k, &nxs[i], &ws[i], &any_nx)) {
+                // mapped from multi-shard .sioq container
+            } else if (!try tfq3.matchPart(&l.tfq3_ctx, module, lo, x, all, k, &pws[i], &ws[i], &any_pw)) {
                 ws[i] = try l.widths.of(module);
                 srcs[i] = try l.stored(module, all, k, ws[i]);
             }
             mixed_widths = mixed_widths or !std.meta.eql(ws[0], ws[i]);
         }
         var starts: [affine.max_runs + 1]usize = undefined;
-        const runs = tfq3.planRuns(parts.len, pws[0..parts.len], ws[0..parts.len], any_pw, mixed_widths, &starts);
+        const runs = if (any_nx) blk: {
+            for (0..parts.len) |r| starts[r] = r;
+            starts[parts.len] = parts.len;
+            break :blk parts.len;
+        } else tfq3.planRuns(parts.len, pws[0..parts.len], ws[0..parts.len], any_pw, mixed_widths, &starts);
         for (parts, ws[0..parts.len], ns) |p, pw, rows| {
             var full: [240]u8 = undefined;
             try affine.admit(try std.fmt.bufPrint(&full, "{s}{s}", .{ base, p }), path, pw, rows);
@@ -282,6 +298,10 @@ const Loader = struct {
             const w = ws[s0];
             var n: usize = 0;
             for (ns[s0..s1]) |x| n += x;
+            if (nxs[s0]) |nd| {
+                sioq.emitRun(&l.sioq_ctx, nd, &out, r, &row, n, k);
+                continue;
+            }
             if (pws[s0] != null) {
                 tfq3.emitRun(&l.tfq3_ctx.nonmoe.?, pws[s0..s1], &out, r, &row, n, k);
                 continue;
@@ -337,7 +357,7 @@ const Loader = struct {
     }
 
     /// This Mac's routed experts' `proj` stacked [own, n, k] at one width; by rows, gate/up keep rows `inter`.
-    fn experts(l: *Loader, i: usize, proj: []const u8, n_all: usize, k_all: usize, part: enum { whole, rows, cols }) !Affine {
+    pub fn experts(l: *Loader, i: usize, proj: []const u8, n_all: usize, k_all: usize, part: enum { whole, rows, cols }) !Affine {
         const every = i == l.c.layers; // the MTP layer: every expert whole on every Mac (its drafts need no exchange)
         const lo = if (every) 0 else l.c.own[0];
         const e = (if (every) l.c.experts else l.c.own[1]) - lo;
@@ -499,7 +519,7 @@ const Loader = struct {
                 .up = undefined,
                 .down = undefined,
             };
-            if (!try tfq3.loadMoe(&moe, l, i, c.moe_inter, D)) {
+            if (!try sioq.loadMoe(&moe, l, i, c.moe_inter, D) and !try tfq3.loadMoe(&moe, l, i, c.moe_inter, D)) {
                 try l.begin(try load_plan.expertBytes(l, i));
                 const by_rows = c.byRows() and i != c.layers;
                 moe.gate = try l.experts(i, "gate_proj", c.moe_inter, D, if (by_rows) .rows else .whole);
@@ -537,9 +557,11 @@ pub fn load(gpa: std.mem.Allocator, device: mtl.Device, dir: []const u8, c: *con
     defer l.shards.deinit(gpa);
     defer l.copies.deinit(gpa);
     defer l.transforms.deinit(gpa);
+    defer l.sioq_ctx.deinit();
     try layout.read(gpa, l.arena, dir, c.layers, &l.shards, &l.names);
     l.widths = try readWidths(l.arena, dir, c);
     try tfq3.initLoader(&l);
+    try sioq.initLoader(&l);
     const D: usize = c.hidden;
     const V: usize = c.vocab;
     const dh_name = prefix ++ "layers.45.shared_head.head"; // a lighter LM head for the MTP drafts (verification keeps lm_head)
@@ -577,7 +599,7 @@ pub fn tally(w: *const Weights, c: *const cfg.Config) affine.Tally {
 
 /// Whether every loaded matrix takes the generated 4/64 kernels (no other width's pipelines needed).
 pub fn native(w: *const Weights, c: *const cfg.Config) bool {
-    if (w.has_tfq3 or !affine.allNative(.{ w.embed, w.head, w.mtp })) return false;
+    if (w.has_tfq3 or w.has_sioq or !affine.allNative(.{ w.embed, w.head, w.mtp })) return false;
     if (w.mtp) |m| if (m.eh_bf16 != null) return false;
     for (w.layers[0..c.run]) |l| if (!layerNative(l)) return false;
     return w.mtp == null or layerNative(w.layers[c.layers]);

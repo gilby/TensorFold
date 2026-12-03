@@ -56,7 +56,7 @@ pub const families: []const api.Family = &.{
     .{ .model_type = "nemotron_h", .formats = affine_widths },
     .{ .model_type = "nemotron_h_puzzle", .formats = affine_widths },
     .{ .model_type = "qwen4_exp", .formats = &flashnext_formats },
-    .{ .model_type = "glm5_next", .formats = &.{ "mlx-q4g64", tf.glm.tfq3.format } },
+    .{ .model_type = "glm5_next", .formats = &.{ "mlx-q4g64", tf.glm.tfq3.format, tf.glm.sioq.format } },
     .{ .model_type = "qwen3_5", .formats = affine_widths },
     .{ .model_type = "qwen3_5_moe", .formats = affine_widths },
     .{ .model_type = "sensenova_loop", .formats = &.{ "bf16", "awq", "mlx-q4g64", "mlx-q5g64", "mlx-q6g64", "mlx-q8g64" } },

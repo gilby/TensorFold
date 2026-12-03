@@ -24,14 +24,20 @@ pub const mtp_drafts = 4;
 /// A chain holds at most this many drafts: the window's last row is the verify's own pick.
 pub const max_held = 7;
 /// The drafter's pass, priced per draft by the depth rule.
-const draft_step_ms = 1.6;
+const draft_step_ms: f64 = 1.6;
+const sioq_draft_step_ms: f64 = 0.8;
 
 /// Where a chain's chance product stops it when TF_GLM_DRAFT_CONFIDENCE is unset on Metal.
 pub const default_confidence = 0.5;
+pub const sioq_default_confidence = 0.28;
 
 /// TF_GLM_DRAFT_CONFIDENCE, read once at load: where a DFlash2 chain's chance product stops it.
 pub fn confidence() !f64 {
     return @import("sys").environment.read(f64, "TF_GLM_DRAFT_CONFIDENCE", default_confidence);
+}
+
+pub fn confidenceFor(has_sioq: bool) !f64 {
+    return @import("sys").environment.read(f64, "TF_GLM_DRAFT_CONFIDENCE", if (has_sioq) sioq_default_confidence else default_confidence);
 }
 
 /// Device bytes one stream's drafter context holds: its taps ring plus every layer's rolling K/V.
@@ -129,7 +135,7 @@ pub const Rounds = struct {
     shared_plain: bool = false, // multi-stream round asked zero drafts across all streams (skip inline pass)
 
     pub fn init(gpa: std.mem.Allocator, sl: *slots_mod.Slots, model: *model_mod.Model, taps: *taps_mod.Taps) !*Rounds {
-        const cut = try confidence();
+        const cut = try confidenceFor(sl.e.w.has_sioq);
         const r = try gpa.create(Rounds);
         errdefer gpa.destroy(r);
         const streams = try gpa.alloc(?*StreamRounds, sl.slots.len);
@@ -296,13 +302,14 @@ pub const Rounds = struct {
             return error.DraftContextSwap;
         };
         defer tree.deinit();
-        r.holdChain(sr, &tree, nodes, out);
+        r.holdChain(sr, &tree, nodes, sr.alone, out);
     }
 
-    /// `sr`'s held chain from `tree`: its best chain, cut by the confidence, at most `depth` drafts.
-    pub fn holdChain(r: *Rounds, sr: *StreamRounds, tree: *const selector.Tree, depth: u32, out: *Round) void {
+    /// `sr`'s held chain from `tree`: its best chain, cut by the confidence (`r.cut` alone, `default_confidence` shared), at most `depth` drafts.
+    pub fn holdChain(r: *Rounds, sr: *StreamRounds, tree: *const selector.Tree, depth: u32, alone: bool, out: *Round) void {
         out.held_n = flatten(tree, &sr.tokens, &sr.chances);
-        cutChances(sr.chances[0..out.held_n], r.cut);
+        const eff_cut = if (alone) r.cut else @max(r.cut, default_confidence);
+        cutChances(sr.chances[0..out.held_n], eff_cut);
         out.held_n = @min(pricedPrefix(sr.chances[0..out.held_n]), depth); // a shared pass's block may be longer
         sr.held_n = out.held_n;
         @memcpy(out.tokens[0..out.held_n], sr.tokens[0..out.held_n]);
@@ -347,7 +354,7 @@ pub const Rounds = struct {
         var trees: [8]selector.Tree = undefined;
         try r.model.proposeBatch(entries[0..members.len], trees[0..members.len]);
         defer for (trees[0..members.len]) |*t| t.deinit();
-        for (members, trees[0..members.len]) |i, *tree| r.holdChain(jobs[i].sr, tree, jobs[i].depth, &out[i]);
+        for (members, trees[0..members.len]) |i, *tree| r.holdChain(jobs[i].sr, tree, jobs[i].depth, false, &out[i]);
     }
 };
 
@@ -560,9 +567,9 @@ pub fn facts(b: *const host.Backend) lanes.Model {
         .draft_prior = &dflash_prior,
         // the verify is the MTP head's forward: its one-Mac windows and shared forwards, learned where the head's are
         .learn_row_costs = single and !b.sl.e.device.tensorUnits(),
-        .window_costs = &host.one_mac_window_costs,
+        .window_costs = if (b.sl.e.w.has_sioq) &host.sioq_window_costs else &host.one_mac_window_costs,
         .shared_costs = if (single) &host.one_mac_shared_costs else &.{},
-        .mtp_step_ms = draft_step_ms / @as(f64, max_held),
+        .mtp_step_ms = (if (b.sl.e.w.has_sioq) sioq_draft_step_ms else draft_step_ms) / @as(f64, max_held),
         .shared_step_ms = 0,
         .depth_rate = host.depth_rate,
         .streams_exact = true,

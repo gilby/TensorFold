@@ -237,7 +237,7 @@ fn writeRow(m: []i32, c: *const Config, pos: u32, r: usize, local: usize) void {
     const lo: u32 = if (pos + 1 > c.window) pos + 1 - c.window else 0;
     const meta = attn.Meta{ .pos = @intCast(pos), .wofs = @intCast(lo % nw), .wbase = @intCast(lo), .cofs = 0, .ncomp = 0 };
     var comp = meta;
-    comp.ncomp = attn.max_selected;
+    comp.ncomp = @intCast(@min(@as(u32, attn.max_selected), pos + 1));
     @memcpy(m[Meta.attn_swa + 8 * r ..][0..8], @as(*const [8]i32, @ptrCast(&meta)));
     @memcpy(m[Meta.attn_comp + 8 * r ..][0..8], @as(*const [8]i32, @ptrCast(&comp)));
 }

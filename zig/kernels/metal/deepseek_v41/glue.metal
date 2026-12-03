@@ -89,7 +89,9 @@ TF_RMS(float, "tf_dsv41_rms_f32w")
     uint3 at [[thread_position_in_grid]]) {
   if (at.x >= a.pairs || at.y >= a.H || at.z >= a.R) return;
   const uint i = TF_CTL == 2 ? (at.x < a.pairs / 2 ? 2 * at.x : 2 * (at.x - a.pairs / 2) + 1) : at.x;
-  const float2 cs = tab[ulong(pos[at.z]) * a.pairs + at.x];
+  const int p_val = pos[at.z];
+  if (p_val < 0) return;
+  const float2 cs = tab[ulong(uint(p_val)) * a.pairs + at.x];
   const ulong from = (ulong(at.z) * a.ldx + at.y * a.hx + a.ox) / 2 + i;
   float2 v = float2(as_type<bfloat2>(X[from]));
   v = float2(tf_g_in(v.x), tf_g_in(v.y));

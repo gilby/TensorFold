@@ -121,6 +121,7 @@ pub const SlotPass = struct {
 
     /// On every rank after the one-slot pass and the row windows (`prev`: the forward's extension so far, slots').
     pub fn init(gpa: std.mem.Allocator, f: *fwd.Forward, one: *gpu.GpuPass, b: *const batch.Batch, nslots: u32, group: u32) !*SlotPass {
+        if (nslots > 16) return error.Slots;
         const x = try gpa.create(SlotPass);
         var assembled = false;
         var registered = false;

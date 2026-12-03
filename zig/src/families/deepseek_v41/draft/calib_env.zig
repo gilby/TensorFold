@@ -235,6 +235,8 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
         s.plain_streams = std.fmt.parseInt(usize, v, 10) catch return error.DraftPlainStreams;
         if (s.plain_streams > max_plain_streams) return error.DraftPlainStreams;
     }
+    if (trimmed(get("TF_DSV41_ONLINE_COSTS"))) |v| s.online_costs = try flag(v, error.DepthKnob);
+    s.slope_scale = try float(get("TF_DSV41_DRAFT_SLOPE_SCALE"), 1.0, 0.1, 4.0);
     return s;
 }
 
@@ -247,7 +249,7 @@ fn flag(v: []const u8, bad: anyerror) !bool {
 fn float(raw: ?[]const u8, default: f64, lo: f64, hi: f64) !f64 {
     const v = trimmed(raw) orelse return default;
     const x = try std.fmt.parseFloat(f64, v);
-    if (x < lo or x > hi) return error.DepthKnob;
+    if (!(x >= lo and x <= hi)) return error.DepthKnob;
     return x;
 }
 

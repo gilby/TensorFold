@@ -66,7 +66,36 @@ pub fn attend(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rat
         .o = cv(attn.Ref, s.o),
     };
     var most: u32 = 0;
-    for (x.segs) |sg| most = @max(most, sg.n);
+    var max_keys: u32 = 0;
+    for (x.segs) |sg| {
+        most = @max(most, sg.n);
+        if (ratio > 0) max_keys = @max(max_keys, (sg.p0 + sg.n) / ratio);
+    }
     const call: attn.Call = .{ .rows = x.rows, .heads = c.heads, .out = .bf16 };
-    try attn.encodeDecodeSegs(&x.p.attn, e, b, cv(attn.Ref, tab), cv(attn.Ref, segs.rowSlots(x)), call, most <= attn.prefetch_rows);
+    if (x.p.sioq) |*nx| {
+        // P1-04: Keep prefill_batch and strict Class A (dec_nax_min == 0) on exact FP32 csa2_attn.
+        if (!x.prefill_batch and nx.useDecNaxProj(x.rows) and nx.attn_dec_nax_min > 0 and x.rows >= nx.attn_dec_nax_min and c.head_dim == 512) {
+            pipelines.sioq.encodeL0Dsv41AttnDecSegsNax(
+                nx,
+                e,
+                s.qrope,
+                s.sel,
+                x.metaRow(if (ratio > 0) Meta.attn_comp else Meta.attn_swa, 8),
+                w.sink,
+                x.table(w.layer),
+                s.o,
+                tab,
+                segs.rowSlots(x),
+                x.rows,
+                c.heads,
+                attn.scale(),
+            );
+            return;
+        }
+    }
+    if (ratio == 0) {
+        try attn.encodeDecodeSegsSwa(&x.p.attn, e, b, cv(attn.Ref, tab), cv(attn.Ref, segs.rowSlots(x)), call, most <= attn.prefetch_rows);
+    } else {
+        try attn.encodeDecodeSegsComp(&x.p.attn, e, b, cv(attn.Ref, tab), cv(attn.Ref, segs.rowSlots(x)), call, most <= attn.prefetch_rows, max_keys);
+    }
 }

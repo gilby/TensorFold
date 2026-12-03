@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 pub const backends: []const []const u8 = &.{"metal"};
 /// This family submits through Metal 4 (where the Mac has it): the server compiles the wrapper's Metal 4 path in.
 pub const metal4 = true;
-pub const families: []const api.Family = &.{.{ .model_type = "deepseek_v41", .formats = &.{"fp8"}, .raw_text = false }};
+pub const families: []const api.Family = &.{.{ .model_type = "deepseek_v41", .formats = &.{ "fp8", "sioq5" }, .raw_text = false }};
 
 pub fn chip(_: Allocator) ?[]const u8 {
     return null;
@@ -27,18 +27,22 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = try std.fmt.allocPrint(a, "this build serves deepseek_v41 checkpoints only, not {s}", .{o.model_type});
         return null;
     }
-    // --decode-share above 0 asks for replies beside prompts (prompts in steps); a malformed setting is refused by name
-    const steps = serve_lanes.stepsFor(o.decode_share) catch |e| {
+    // Default to interleaved decode share (steps_decode_share = 0.35) routed through default_decode_share so Share.default_arm_rows (32,768)
+    // lets medium prompts (< 32K) run whole interleaved with decode rounds while long >= 32K prompts stay low-gap capped (--decode-share 0 opts out).
+    const default_decode_share: ?f64 = if (o.decode_share == null and env.Process.get(.{}, "TF_DSV41_PREFILL_PIECES") == null) @as(?f64, serve_lanes.steps_decode_share) else null;
+    const eff_decode_share: ?f64 = o.decode_share orelse default_decode_share;
+    const steps = serve_lanes.stepsFor(eff_decode_share) catch |e| {
         problem.* = switch (e) {
-            error.BadDecodeShare => try std.fmt.allocPrint(a, "--decode-share {d}: expected a share from 0 to under 1", .{o.decode_share.?}),
+            error.BadDecodeShare => try std.fmt.allocPrint(a, "--decode-share {d}: expected a share from 0 to under 1", .{eff_decode_share.?}),
             else => try env.describe(a, "TF_DSV41_PREFILL_PIECES", env.Process.get(.{}, "TF_DSV41_PREFILL_PIECES") orelse ""),
         };
         return null;
     };
     const opts: pkg.boot.Options = .{
-        .slots = @max(1, @min(o.lanes, 16)),
+        .slots = @max(1, @min(o.lanes, 64)),
         .context = if (o.context) |c| @intCast(@max(c, 1)) else null,
         .drafts = o.drafts,
+        .drafter = o.drafter,
         .cache_bytes = if (o.prompt_cache_gib) |g| @intFromFloat(@max(g, 0) * (1 << 30)) else 4 << 30,
         .vision = o.vision != null,
         .image_tokens = if (o.vision) |v| v.image_tokens else 4096,
@@ -46,6 +50,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .small = try env.read(bool, "TF_DSV41_SMALL", false),
         .steps = steps,
         .decode_share = o.decode_share,
+        .default_decode_share = default_decode_share,
+        .prompt_int8 = o.prompt_int8,
         .round_prof = try env.read(bool, "TF_DSV41_ROUND_PROF", false),
         .pool_tokens = try env.read(?u64, "TF_DSV41_POOL_TOKENS", null),
     };

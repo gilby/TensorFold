@@ -19,9 +19,12 @@ pub const fused = @import("fused.zig");
 pub const hc = @import("hc.zig");
 pub const glue_k = @import("glue_k.zig");
 pub const fold = @import("fold.zig");
+pub const sioq = @import("sioq_ops.zig");
+pub const tfq5 = @import("tfq5_dsv41.zig");
+pub const fitq = @import("fitq_dsv41.zig");
 
-/// Rows a decode launch carries at most (the row kernels' widest tier).
-pub const max_rows = 16;
+/// Rows a launch carries at most (R44.2: 1792 = 28 x 64 chunks, batches 16 x 112t short prompts in ONE GPU forward pass).
+pub const max_rows = 1792;
 
 /// The shapes the kernels fix at compile time: a config that differs is refused before anything is built.
 pub fn check(c: *const Config) !void {
@@ -55,8 +58,11 @@ pub const Pipelines = struct {
     route: mtl.Pipeline,
     /// the DSpark blocks' route at their own expert count and top-k (null without blocks)
     route_dspark: ?mtl.Pipeline,
+    gate_plan_dspark: ?mtl.Pipeline,
+    gate_plan_dspark_256: ?mtl.Pipeline,
     /// the backbone's gate matvec, route and experts' plan in one launch (moe.zig's decode MoE)
     gate_plan: mtl.Pipeline,
+    gate_plan_256: ?mtl.Pipeline,
     topk512: mtl.Pipeline,
     cand: mtl.Pipeline,
     cand_segs: mtl.Pipeline,
@@ -65,6 +71,9 @@ pub const Pipelines = struct {
     hc: hc.Pipelines,
     glue_k: glue_k.Pipelines,
     fold: fold.Pipelines,
+    sioq: ?sioq.Pipelines = null,
+    tfq5: ?tfq5.Pipelines = null,
+    fitq: ?fitq.Pipelines = null,
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device, c: *const Config) !Pipelines {
         try check(c);
@@ -93,8 +102,14 @@ pub const Pipelines = struct {
         errdefer p.route.deinit();
         p.route_dspark = if (c.mtp_layers > 0 and c.dspark_experts > 0) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_select") else null;
         errdefer if (p.route_dspark) |r| r.deinit();
+        p.gate_plan_dspark = if (c.mtp_layers > 0 and c.dspark_experts > 0) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_gate_plan") else null;
+        errdefer if (p.gate_plan_dspark) |r| r.deinit();
+        p.gate_plan_dspark_256 = if (c.mtp_layers > 0 and c.dspark_experts > 0 and c.dspark_experts <= 512) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_gate_plan_256") else null;
+        errdefer if (p.gate_plan_dspark_256) |r| r.deinit();
         p.gate_plan = try routeAt(a, device, c.experts, c.topk, "tf_dsv41_route_gate_plan");
         errdefer p.gate_plan.deinit();
+        p.gate_plan_256 = if (c.experts <= 512) try routeAt(a, device, c.experts, c.topk, "tf_dsv41_route_gate_plan_256") else null;
+        errdefer if (p.gate_plan_256) |r| r.deinit();
         p.topk512 = try one(device, sources.dsv41.topk512, "tf_topk512");
         errdefer p.topk512.deinit();
         p.cand = try cand.load(device);
@@ -110,10 +125,20 @@ pub const Pipelines = struct {
         p.glue_k = try glue_k.Pipelines.load(device);
         errdefer p.glue_k.deinit();
         p.fold = try fold.Pipelines.load(device);
+        errdefer p.fold.deinit();
+        const use_sioq_dense = c.format == .sioq5 or c.format == .tfq5 or c.format == .fitq;
+        p.sioq = if (use_sioq_dense) try sioq.Pipelines.load(device) else null;
+        errdefer if (p.sioq) |*nx| nx.deinit();
+        p.tfq5 = if (c.format == .tfq5) try tfq5.Pipelines.load(device) else null;
+        errdefer if (p.tfq5) |*t5| t5.deinit();
+        p.fitq = if (c.format == .fitq) try fitq.Pipelines.load(device, max_rows, c.hidden, c.expert_width, c.topk) else null;
         return p;
     }
 
     pub fn deinit(p: *Pipelines) void {
+        if (p.fitq) |*fq| fq.deinit();
+        if (p.tfq5) |*t5| t5.deinit();
+        if (p.sioq) |*nx| nx.deinit();
         p.fp8.deinit();
         p.tile.deinit();
         p.mma.deinit();
@@ -126,7 +151,10 @@ pub const Pipelines = struct {
         p.engram.deinit();
         p.route.deinit();
         if (p.route_dspark) |r| r.deinit();
+        if (p.gate_plan_dspark) |r| r.deinit();
+        if (p.gate_plan_dspark_256) |r| r.deinit();
         p.gate_plan.deinit();
+        if (p.gate_plan_256) |r| r.deinit();
         p.topk512.deinit();
         p.cand.deinit();
         p.cand_segs.deinit();

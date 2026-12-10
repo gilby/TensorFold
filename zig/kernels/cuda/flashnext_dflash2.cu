@@ -63,8 +63,10 @@ __device__ void head_norm_rope(const uint16_t* src, const uint16_t* weight, uint
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int d = lane + 32 * j, i = d % 64;
-    const double angle = (double)pos / pow((double)theta, (double)(2 * i) / 128.0);
-    const float c = bf(rb((float)cos(angle))), s = bf(rb((float)sin(angle)));
+    const float inv_freq = exp2f(-log2f(theta) * (float)(2 * i) * (1.0f / 128.0f));
+    float s_raw, c_raw;
+    sincosf((float)pos * inv_freq, &s_raw, &c_raw);
+    const float c = bf(rb(c_raw)), s = bf(rb(s_raw));
     const float rot = d < 64 ? -nrm[d + 64] : nrm[d - 64];
     dst[d] = rb(bf(rb(nrm[d] * c)) + bf(rb(rot * s)));
   }
@@ -406,6 +408,418 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_walk(
       }
       prev = best_id;
       seq[1 + e] = prev;
+    }
+    __syncthreads();
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_pack_draft_x(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ out, uint32_t lanes, uint32_t block, uint32_t width) {
+  const uint32_t draft_rows = block - 1;
+  const uint32_t out_row = blockIdx.x;
+  if (out_row >= lanes * draft_rows) return;
+  const uint32_t lane = out_row / draft_rows;
+  const uint32_t slot = out_row % draft_rows;
+  const uint32_t in_row = lane * block + 1 + slot;
+  const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)in_row * width);
+  uint4* dst = reinterpret_cast<uint4*>(out + (size_t)out_row * width);
+  const uint32_t vecs = width / 8;
+  for (uint32_t i = threadIdx.x; i < vecs; i += 256) dst[i] = src[i];
+}
+
+extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_block_qkv_batch(
+    const uint16_t* __restrict__ qr, const uint16_t* __restrict__ kr, const uint16_t* __restrict__ vr,
+    const uint16_t* __restrict__ qw, const uint16_t* __restrict__ kw, const DraftMeta* __restrict__ meta_arr,
+    BlockQkvArgs a, uint16_t* __restrict__ q, uint16_t* __restrict__ kb, uint16_t* __restrict__ vb) {
+  __shared__ float nrm[128];
+  const int unit = blockIdx.x, row = blockIdx.y;
+  if (unit >= QH + KVH || row >= (int)a.rows) return;
+  const uint32_t lane_idx = (uint32_t)row / a.block;
+  const uint32_t pos = meta_arr[lane_idx].anchor + ((uint32_t)row % a.block);
+  if (unit < QH) {
+    const size_t off = ((size_t)row * QH + unit) * HD;
+    head_norm_rope(qr + off, qw, pos, a.eps, a.theta, q + off, nrm);
+    return;
+  }
+  const int head = unit - QH;
+  const size_t off = ((size_t)row * KVH + head) * HD;
+  head_norm_rope(kr + off, kw, pos, a.eps, a.theta, kb + off, nrm);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) vb[off + threadIdx.x + 32 * j] = vr[off + threadIdx.x + 32 * j];
+}
+
+extern "C" __global__ void __launch_bounds__(32) tf_fn_df2_attend_batch(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ kb, const uint16_t* __restrict__ vb,
+    const uint64_t* __restrict__ k_rings, const uint64_t* __restrict__ v_rings, const DraftMeta* __restrict__ meta_arr,
+    AttendArgs a, float* __restrict__ part) {
+  const int blk = blockIdx.x, kh = blk / G_SPLITS, g0 = (blk % G_SPLITS) * G_SUB;
+  const int row = blockIdx.y, chunk = blockIdx.z, lane = threadIdx.x;
+  if (blk >= KVH * G_SPLITS || row >= (int)a.rows) return;
+  const uint32_t lane_idx = (uint32_t)row >> 3;
+  const uint32_t slot = (uint32_t)row & 7u;
+  const DraftMeta m = meta_arr[lane_idx];
+  const uint32_t anchor = m.anchor, from = m.from, lo = m.lo, retained = m.retained, keys = m.keys;
+  if ((uint32_t)chunk * CHUNK >= keys) {
+    // Write -inf sentinel for unused chunks so merge skips them safely when lanes have different context lengths.
+#pragma unroll
+    for (int g = 0; g < G_SUB; ++g) {
+      float* o = part + ((((size_t)row * KVH + kh) * a.chunks + chunk) * G + g0 + g) * PART;
+      if (lane == 0) {
+        o[HD] = -CUDART_INF_F;
+        o[HD + 1] = 0.f;
+      }
+    }
+    return;
+  }
+  const uint16_t* k_ring = reinterpret_cast<const uint16_t*>(k_rings[lane_idx]);
+  const uint16_t* v_ring = reinterpret_cast<const uint16_t*>(v_rings[lane_idx]);
+  const uint16_t* kb_lane = kb + ((size_t)lane_idx * 8 * KVH) * HD;
+  const uint16_t* vb_lane = vb + ((size_t)lane_idx * 8 * KVH) * HD;
+  const uint32_t reach = anchor + slot + 1;
+  const uint32_t row_lo = max(from, reach > a.window ? reach - a.window : 0u);
+  const uint16_t* qr = q + ((size_t)row * QH + kh * G + g0) * HD;
+  V4 out[G_SUB];
+  float maximum[G_SUB], total[G_SUB];
+#pragma unroll
+  for (int g = 0; g < G_SUB; ++g) {
+    maximum[g] = -CUDART_INF_F;
+    total[g] = 0.f;
+    out[g] = {0.f, 0.f, 0.f, 0.f};
+  }
+  const uint32_t first = chunk * CHUNK, last = min(keys, first + CHUNK);
+  for (uint32_t base = first; base < last; base += 32) {
+    const uint32_t key = base + lane;
+    const bool in_range = key < last, is_ctx = key < retained;
+    const bool live = in_range && (!is_ctx || lo + key >= row_lo);
+    float dot[G_SUB];
+#pragma unroll
+    for (int g = 0; g < G_SUB; ++g) dot[g] = 0.f;
+    uint32_t row_off = 0;
+    if (in_range) {
+      const uint32_t krow = is_ctx ? (lo + key) % a.ring : key - retained;
+      row_off = (krow * KVH + kh) * HD;
+      const uint16_t* kp = (is_ctx ? k_ring : kb_lane) + row_off;
+#pragma unroll
+      for (int d = 0; d < 32; ++d) {
+        const V4 kv = load4(kp + d * 4);
+#pragma unroll
+        for (int g = 0; g < G_SUB; ++g) {
+          const V4 qv = load4(qr + (g * 32 + d) * 4);
+          dot[g] = __fmaf_rn(qv.w, kv.w, __fmaf_rn(qv.z, kv.z, __fmaf_rn(qv.y, kv.y, __fmaf_rn(qv.x, kv.x, dot[g]))));
+        }
+      }
+    }
+    float p[G_SUB];
+#pragma unroll
+    for (int g = 0; g < G_SUB; ++g) {
+      float score = live ? dot[g] * a.scale : -CUDART_INF_F;
+      bool nan = isnan(maximum[g]) || __any_sync(0xffffffffu, isnan(score));
+      float mx = score;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, mx, o);
+        mx = fmaxf(mx, other);
+      }
+      const float next = nan ? CUDART_NAN_F : fmaxf(maximum[g], mx);
+      const float old_w = maximum[g] == -CUDART_INF_F ? 0.f : expf(maximum[g] - next);
+      p[g] = live ? expf(score - next) : 0.f;
+      total[g] = __fmaf_rn(total[g], old_w, warp_sum(p[g]));
+      out[g].x *= old_w;
+      out[g].y *= old_w;
+      out[g].z *= old_w;
+      out[g].w *= old_w;
+      maximum[g] = next;
+    }
+    const uint32_t count = min(32u, last - base);
+    for (uint32_t j = 0; j < count; ++j) {
+      const bool seen = __shfl_sync(0xffffffffu, (int)live, j) != 0;
+      const uint32_t off = __shfl_sync(0xffffffffu, row_off, j);
+      const uint16_t* vp = (base + j < retained ? v_ring : vb_lane) + off;
+      const V4 x = seen ? load4(vp + lane * 4) : V4{0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int g = 0; g < G_SUB; ++g) {
+        const float weight = __shfl_sync(0xffffffffu, p[g], j);
+        out[g] = {__fmaf_rn(weight, x.x, out[g].x), __fmaf_rn(weight, x.y, out[g].y),
+                  __fmaf_rn(weight, x.z, out[g].z), __fmaf_rn(weight, x.w, out[g].w)};
+      }
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < G_SUB; ++g) {
+    float* o = part + ((((size_t)row * KVH + kh) * a.chunks + chunk) * G + g0 + g) * PART;
+    *reinterpret_cast<float4*>(o + lane * 4) = make_float4(out[g].x, out[g].y, out[g].z, out[g].w);
+    if (lane == 0) {
+      o[HD] = maximum[g];
+      o[HD + 1] = total[g];
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16_map(
+    const uint16_t* __restrict__ logits, const uint32_t* __restrict__ vocab_map, TopkArgs a,
+    float* __restrict__ vals, uint32_t* __restrict__ ids) {
+  __shared__ float hv[256];
+  __shared__ int hi[256], ht[256], nonfinite;
+  const int row = blockIdx.x, t = threadIdx.x;
+  if (row >= (int)a.rows) return;
+  const uint16_t* x = logits + (size_t)row * a.stride;
+  if (t == 0) nonfinite = 0;
+  __syncthreads();
+  float v[TOPK];
+  int id[TOPK];
+#pragma unroll
+  for (int k = 0; k < TOPK; ++k) {
+    v[k] = -CUDART_INF_F;
+    id[k] = 0x7fffffff;
+  }
+  const uint32_t v8 = (((uintptr_t)x & 15u) == 0u) ? (a.vocab & ~7u) : 0u;
+  for (uint32_t base = (uint32_t)t * 8u; base < v8; base += 256u * 8u) {
+    const uint4 raw4 = *reinterpret_cast<const uint4*>(x + base);
+    const uint16_t raw[8] = {
+      (uint16_t)(raw4.x & 0xffffu), (uint16_t)(raw4.x >> 16),
+      (uint16_t)(raw4.y & 0xffffu), (uint16_t)(raw4.y >> 16),
+      (uint16_t)(raw4.z & 0xffffu), (uint16_t)(raw4.z >> 16),
+      (uint16_t)(raw4.w & 0xffffu), (uint16_t)(raw4.w >> 16),
+    };
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if ((raw[j] & 0x7f80u) == 0x7f80u) {
+        nonfinite = 1;
+        continue;
+      }
+      const float score = bf(raw[j]);
+      const int tok = (int)(base + j);
+      if (!beats(score, tok, v[TOPK - 1], id[TOPK - 1])) continue;
+      int k = TOPK - 1;
+      while (k > 0 && beats(score, tok, v[k - 1], id[k - 1])) {
+        v[k] = v[k - 1];
+        id[k] = id[k - 1];
+        --k;
+      }
+      v[k] = score;
+      id[k] = tok;
+    }
+  }
+  for (uint32_t tok = v8 + t; tok < a.vocab; tok += 256u) {
+    const uint16_t raw = x[tok];
+    if ((raw & 0x7f80u) == 0x7f80u) {
+      nonfinite = 1;
+      continue;
+    }
+    const float score = bf(raw);
+    if (!beats(score, (int)tok, v[TOPK - 1], id[TOPK - 1])) continue;
+    int k = TOPK - 1;
+    while (k > 0 && beats(score, (int)tok, v[k - 1], id[k - 1])) {
+      v[k] = v[k - 1];
+      id[k] = id[k - 1];
+      --k;
+    }
+    v[k] = score;
+    id[k] = (int)tok;
+  }
+  __syncthreads();
+  if (nonfinite) {
+    if (t < (int)a.k) {
+      vals[(size_t)row * a.k + t] = -CUDART_INF_F;
+      ids[(size_t)row * a.k + t] = 0xffffffffu;
+    }
+    return;
+  }
+  int ptr = 0;
+  for (int pick = 0; pick < TOPK; ++pick) {
+    hv[t] = ptr < TOPK ? v[ptr] : -CUDART_INF_F;
+    hi[t] = ptr < TOPK ? id[ptr] : 0x7fffffff;
+    ht[t] = t;
+    __syncthreads();
+#pragma unroll
+    for (int o = 128; o > 0; o >>= 1) {
+      if (t < o && beats(hv[t + o], hi[t + o], hv[t], hi[t])) {
+        hv[t] = hv[t + o];
+        hi[t] = hi[t + o];
+        ht[t] = ht[t + o];
+      }
+      __syncthreads();
+    }
+    if (t == 0 && pick < (int)a.k) {
+      vals[(size_t)row * a.k + pick] = hv[0];
+      const uint32_t local_id = (uint32_t)hi[0];
+      ids[(size_t)row * a.k + pick] = (vocab_map != nullptr && local_id < a.vocab) ? vocab_map[local_id] : local_id;
+    }
+    const int won = ht[0];
+    __syncthreads();
+    if (t == won) ++ptr;
+  }
+}
+
+struct SampleMeta {
+  uint64_t seed;
+  uint64_t pos0;
+  float inv_temp;
+  float top_p;
+  float min_log;
+  uint32_t top_k;
+};
+
+__device__ __forceinline__ uint64_t df2_mix(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ULL;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ double df2_uniform(uint64_t seed, uint64_t pos, uint64_t id) {
+  const uint64_t base = df2_mix(df2_mix(seed + 0x9E3779B97F4A7C15ULL) ^ (pos * 0xD1B54A32D192ED03ULL));
+  const uint64_t bits = df2_mix(base ^ id);
+  return (double)(bits >> 11) * 0x1p-53 + 0x1p-54;
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_walk_batch(
+    const float* __restrict__ uv, const uint32_t* __restrict__ ui, const uint16_t* __restrict__ h,
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, const SampleMeta* __restrict__ smeta,
+    WalkArgs a, uint32_t* __restrict__ seq, float* __restrict__ probs) {
+  __shared__ float part[8][TOPK];
+  __shared__ uint32_t prev;
+  const int b = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const float* uv_b = uv + (size_t)b * a.slots * a.top;
+  const uint32_t* ui_b = ui + (size_t)b * a.slots * a.top;
+  const uint16_t* h_b = h + (size_t)b * a.slots * a.rank;
+  uint32_t* seq_b = seq + (size_t)b * (a.slots + 1);
+  float* probs_b = probs ? (probs + (size_t)b * a.slots) : nullptr;
+  const bool use_gumbel = (smeta != nullptr) && (smeta[b].inv_temp > 0.f);
+  const SampleMeta sm = use_gumbel ? smeta[b] : SampleMeta{0, 0, 0.f, 0.f, -CUDART_INF_F, 0};
+  if (t == 0) prev = seq_b[0];
+  __syncthreads();
+  for (uint32_t e = 0; e < a.slots; ++e) {
+    if (prev >= a.vocab) {
+      if (t == 0) {
+        seq_b[1 + e] = 0xffffffffu;
+        if (probs_b) probs_b[e] = 0.f;
+      }
+      continue;
+    }
+    const float ah = bf(rb(bf(A[(size_t)prev * a.rank + t]) * bf(h_b[(size_t)e * a.rank + t])));
+    for (uint32_t c = 0; c < a.top; ++c) {
+      const uint32_t cand = ui_b[e * a.top + c];
+      const float bv = cand < a.vocab ? bf(B[(size_t)cand * a.rank + t]) : 0.f;
+      const float s = warp_sum(ah * bv);
+      if (lane == 0) part[warp][c] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+      if (!use_gumbel) {
+        float scores[TOPK];
+        float best = -CUDART_INF_F;
+        uint32_t best_id = 0xffffffffu;
+        for (uint32_t c = 0; c < a.top; ++c) {
+          const uint32_t cand = ui_b[e * a.top + c];
+          if (cand >= a.vocab) {
+            scores[c] = -CUDART_INF_F;
+            continue;
+          }
+          float s = uv_b[e * a.top + c];
+          for (uint32_t k = 0; k < a.rank / 32; ++k) s += part[k][c];
+          if (a.softcap > 0.f) s = a.softcap * tanhf(s / a.softcap);
+          scores[c] = isfinite(s) ? s : -CUDART_INF_F;
+          if (scores[c] > best) {
+            best = scores[c];
+            best_id = cand;
+          }
+        }
+        float denom = 0.f;
+        if (best_id < a.vocab) {
+          for (uint32_t c = 0; c < a.top; ++c) {
+            if (scores[c] > -CUDART_INF_F) denom += expf(scores[c] - best);
+          }
+        }
+        prev = best_id;
+        seq_b[1 + e] = prev;
+        if (probs_b) probs_b[e] = (denom > 0.f) ? (1.f / denom) : 0.f;
+      } else {
+        float s_val[TOPK];
+        uint32_t s_id[TOPK];
+        int n = 0;
+        for (uint32_t c = 0; c < a.top; ++c) {
+          const uint32_t cand = ui_b[e * a.top + c];
+          if (cand >= a.vocab) continue;
+          float s = uv_b[e * a.top + c];
+          for (uint32_t k = 0; k < a.rank / 32; ++k) s += part[k][c];
+          if (a.softcap > 0.f) s = a.softcap * tanhf(s / a.softcap);
+          if (!isfinite(s)) continue;
+          int p = n++;
+          while (p > 0 && (s > s_val[p - 1] || (s == s_val[p - 1] && cand < s_id[p - 1]))) {
+            s_val[p] = s_val[p - 1];
+            s_id[p] = s_id[p - 1];
+            --p;
+          }
+          s_val[p] = s;
+          s_id[p] = cand;
+        }
+        if (n == 0) {
+          prev = 0xffffffffu;
+          seq_b[1 + e] = prev;
+          if (probs_b) probs_b[e] = 0.f;
+        } else {
+          const float best_raw = s_val[0];
+          float denom = 0.f;
+          for (int j = 0; j < n; ++j) denom += expf(s_val[j] - best_raw);
+          const bool use_margin = (sm.top_k & 0x80000000u) != 0u;
+          const uint32_t tk_clean = sm.top_k & 0x7fffffffu;
+          int k = (tk_clean > 0u && tk_clean < (uint32_t)n) ? (int)tk_clean : n;
+          double scaled[TOPK];
+          const double inv_t = (double)sm.inv_temp;
+          for (int j = 0; j < k; ++j) scaled[j] = (double)s_val[j] * inv_t;
+          int keep = k;
+          if (sm.top_p > 0.f && sm.top_p < 1.f) {
+            double ps[TOPK], ptot = 0.0;
+            for (int j = 0; j < k; ++j) {
+              ps[j] = exp(scaled[j] - scaled[0]);
+              ptot += ps[j];
+            }
+            double cum = 0.0;
+            int below = 0;
+            for (int j = 0; j < k; ++j) {
+              cum += ps[j] / ptot;
+              if (cum < (double)sm.top_p) ++below;
+            }
+            if (below + 1 < keep) keep = below + 1;
+          }
+          if (isfinite(sm.min_log)) {
+            const double floor_v = scaled[0] + (double)sm.min_log;
+            int m = 0;
+            for (int j = 0; j < keep; ++j) {
+              if (scaled[j] >= floor_v) ++m;
+            }
+            keep = m > 0 ? m : 1;
+          }
+          int pick = 0;
+          double best_g = -1e308;
+          double second_g = -1e308;
+          const uint64_t pos = sm.pos0 + (uint64_t)e;
+          for (int j = 0; j < keep; ++j) {
+            const double u = df2_uniform(sm.seed, pos, (uint64_t)s_id[j]);
+            const double g = -log(-log(u));
+            const double sc = scaled[j] + g;
+            if (j == 0 || sc > best_g) {
+              if (j > 0) second_g = best_g;
+              best_g = sc;
+              pick = j;
+            } else if (sc > second_g) {
+              second_g = sc;
+            }
+          }
+          prev = s_id[pick];
+          seq_b[1 + e] = prev;
+          if (probs_b) {
+            if (use_margin && keep > 1) {
+              const float margin = (float)(best_g - second_g);
+              probs_b[e] = 1.f / (1.f + expf(-margin));
+            } else {
+              probs_b[e] = (denom > 0.f) ? (expf(s_val[pick] - best_raw) / denom) : 0.f;
+            }
+          }
+        }
+      }
     }
     __syncthreads();
   }

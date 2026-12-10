@@ -3,6 +3,7 @@ const flashnext_geom = @import("cuda_shape.zig");
 pub fn NS(comptime S: flashnext_geom.Shape) type {
     return struct {
         //! The MoE pass's native experts: NVFP4, block-FP8 or BF16 pairs, shared on rank 0.
+        const std = @import("std");
         const cuda = @import("cuda");
         const wt = @import("cuda_prompt_wt.zig").NS(S);
         const mixed = @import("cuda_mixed_experts.zig").NS(S);
@@ -98,15 +99,26 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
             const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
             if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
-            const side = try shared.fork(self, native, n);
+            const nv4_pt = if (owned.format == .nvfp4) nvfp4_tile.size(self.k, n) else 0;
+            const nv4_sx: ?cuda.nvfp4_shared.Shared = if (owned.format == .nvfp4 and nv4_pt == 16 and !owned.view().relu2)
+                nvfp4SharedTake(self, native, n)
+            else
+                null;
+            const side = if (nv4_sx != null) null else try shared.fork(self, native, n);
             switch (owned.format) {
                 .nvfp4 => {
-                    const pt = nvfp4_tile.size(self.k, n);
+                    const pt = nv4_pt;
                     // Keep the interleaved 11-slot scan: only E and the routed launch bound change.
                     try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
                     const items = cuda.grouped.maxItems(item_pairs, e, pt);
-                    try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
-                    try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+                    if (nv4_sx) |sh| {
+                        const sf = self.k.nvfp4.shared.?;
+                        try cuda.nvfp4_shared.launchUp(&self.k.nvfp4, sf, self.stream, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, sh, n);
+                        try cuda.nvfp4_shared.launchDown(&self.k.nvfp4, sf, self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, sh, n);
+                    } else {
+                        try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                        try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+                    }
                 },
                 .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots, native.world),
                 .bf16 => {
@@ -120,12 +132,35 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 },
                 else => return error.UnsupportedQuantization,
             }
-            if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+            if (nv4_sx == null) {
+                if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+            }
             if (native.world != 1) {
                 const collective = self.m.collective orelse return error.TensorParallelUnavailable;
                 if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
                 try collective.sum(self.stream, s.y, pairs * dims);
             }
+        }
+
+        fn nvfp4SharedEnabled() bool {
+            const raw = std.c.getenv("TF_FLASHNEXT_NVFP4_SHARED_MOE") orelse return true;
+            return !std.mem.eql(u8, std.mem.span(raw), "0");
+        }
+
+        fn nvfp4SharedTake(self: anytype, native: *const mixed.Owned, n: usize) ?cuda.nvfp4_shared.Shared {
+            if (!nvfp4SharedEnabled()) return null;
+            if (self.k.nvfp4.shared == null or self.k.nvfp4.warps != 4) return null;
+            if (native.world != 1 or native.rank != 0 or native.split_shared) return null;
+            const s = self.s;
+            const sh: cuda.nvfp4_shared.Shared = .{
+                .gate = native.shared[0].native orelse return null,
+                .up = native.shared[1].native orelse return null,
+                .down = native.shared[2].native orelse return null,
+                .act = s.shared_act,
+                .y = s.y + (s.slots - 1) * dims * 4,
+                .ldy = s.slots * dims,
+            };
+            return if (cuda.nvfp4_shared.fits(sh, n, dims)) sh else null;
         }
 
         /// Rank 0 down/sharedScatter write every MoE slot; other ranks need y cleared for the rank sum.

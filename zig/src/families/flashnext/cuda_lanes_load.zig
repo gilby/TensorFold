@@ -40,7 +40,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (use_dflash and o.slide) return error.FlashNextDrafterSlideUnsupported;
             if (use_dflash and captured != null) return error.FlashNextDrafterCapturedUnsupported;
             if (use_dflash and o.loop_adapter != null) return error.FlashNextDrafterLoopUnsupported;
-            if (use_dflash and o.drafter_bits != 0 and o.drafter_bits != 4) return error.FlashNextDrafterBitsUnsupported;
+            if (use_dflash and o.drafter_bits != 0 and o.drafter_bits != 4 and o.drafter_bits != 8) return error.FlashNextDrafterBitsUnsupported;
             if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
             const checked = try config.read(gpa, io, dir);
             const mode = checked.mode;
@@ -108,7 +108,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (e.chunk != e.busy_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
             if (o.vision) |limits| {
                 if (own.set != null) return error.VisionCapturedSetUnsupported;
-                own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
+                const prep_media_fn = if (@import("cuda_heads.zig").NS(S).Heads.kvFp4()) own.glue.f.prep_media_fp4 else own.glue.f.prep_media;
+                own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, prep_media_fn, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
                 own.engine.image_factory = own.vision;
             }
             errdefer if (own.vision) |v| v.deinit();
@@ -119,8 +120,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             if (own.engine.loop != null) own.parts.on = false;
             // external --drafter (DFlash2) or embedded MTP head unless --no-drafts
             if (use_dflash) {
-                if (o.drafter_bits != 0) std.log.info("flashnext CUDA DFlash2: loading published BF16 weights (--drafter-bits {d}; quantized drafter weights not wired)", .{o.drafter_bits});
-                own.dflash = try dflash2.Drafter.init(gpa, io, driver, own.engine, o.drafter.?);
+                own.dflash = try dflash2.Drafter.initWithBits(gpa, io, driver, own.engine, o.drafter.?, o.drafter_bits);
             } else if (o.drafts and (o.tp == 1 or o.rank == 0)) {
                 own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
                 const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);

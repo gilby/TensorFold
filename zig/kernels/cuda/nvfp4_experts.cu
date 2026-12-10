@@ -560,3 +560,4 @@ template __global__ void nvfp4_expert_kernel<1, 1, 1>(const __nv_bfloat16* __res
 }
 
 #include "nvfp4_experts_prompt.cuh"
+#include "nvfp4_moe_shared.cuh"

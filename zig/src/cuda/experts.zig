@@ -354,6 +354,7 @@ pub const Nvfp4Experts = struct {
     pair_fns: [2]Function, // paired prompt SwiGLU gate-up and bf16 down, 128 pairs an item
     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
     fact128_fns: [2]Function, // optional WM=2 twins with unchanged per-row FACT arithmetic
+    shared: ?@import("nvfp4_moe_shared.zig").Fns = null, // 4-warp NVFP4 + fused E2M3/MXFP8/BF16 shared expert
     warps: usize, // resident decode warp count
     pub const cols = 32; // output columns a block
     pub const words = 144; // int32 a (32 columns, 32 inputs) block: 128 code words, then 16 of e4m3 scales
@@ -422,6 +423,7 @@ pub const Nvfp4Experts = struct {
             try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));
         }
         try @import("experts_fact128.zig").load(&mod, &e);
+        if (warps == 4) e.shared = @import("nvfp4_moe_shared.zig").Fns.init(mod, sms) catch null;
         return e;
     }
 

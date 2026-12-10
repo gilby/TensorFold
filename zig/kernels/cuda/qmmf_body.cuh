@@ -8,7 +8,7 @@
 #ifdef TF_QMMF_STRIDED
     static_assert(BN == 64 || BN == 32 || (MODE == BF16 && BN == 16), "a block reads 64/32/16-col tiles");
 #else
-    static_assert(BN == 64 || BN == 32 || ((MODE == BF16 || MODE == FP4 || MODE == MXFP8) && BN == 128) || (MODE == BF16 && BN == 16), "packed column tiles");
+    static_assert(BN == 64 || BN == 32 || ((MODE == BF16 || MODE == FP4 || MODE == MXFP8 || MODE == E2M3) && BN == 128) || (MODE == BF16 && BN == 16), "packed column tiles");
 #endif
     extern __shared__ __align__(128) unsigned char buf[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -61,7 +61,7 @@
         }
         if (!(what & 2)) return;
         unsigned char* pw = p + T::X;
-        constexpr int TILE_BYTES = MODE == FP4 ? 64 * GS / 2 : MODE == BF16 ? 64 * GS * 2 : 64 * GS;
+        constexpr int TILE_BYTES = MODE == FP4 ? 64 * GS / 2 : MODE == E2M3 ? 64 * GS * 3 / 4 : MODE == BF16 ? 64 * GS * 2 : 64 * GS;
 #if __CUDA_ARCH__ >= 1200 && !defined(TF_QMMF_STRIDED)
         if constexpr (T::BARRIERS > 0) {
             if (tid == 0) {
@@ -191,7 +191,7 @@
                 const uint2 v = *reinterpret_cast<const uint2*>(ps + col * 4);
                 sq[j][0] = v.x;
                 sq[j][1] = v.y;
-            } else if constexpr (MODE == MXFP8) {
+            } else if constexpr (MODE == MXFP8 || MODE == E2M3) {
                 const uint32_t v = *reinterpret_cast<const uint32_t*>(ps + col * 2);
                 sq[j][0] = v & 0xFFFFu;
                 sq[j][1] = v >> 16;
@@ -199,6 +199,9 @@
             if constexpr (MODE == FP4) {
                 const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
                 wq[j] = make_uint4(u.x, u.y, 0u, 0u);
+            } else if constexpr (MODE == E2M3) {
+                const uint32_t* p32 = reinterpret_cast<const uint32_t*>(pw) + jj * 96;
+                wq[j] = make_uint4(p32[lane], p32[32 + lane], p32[64 + lane], 0u);
             } else if constexpr (MODE != BF16) {
                 wq[j] = reinterpret_cast<const uint4*>(pw)[jj * 32 + lane];
             }
@@ -238,6 +241,13 @@
 #endif
                     b0 = v.x;
                     b1 = v.y;
+                } else if constexpr (MODE == E2M3) {
+                    const uint32_t u24 = (kt == 0) ? wq[j].x
+                                       : (kt == 1) ? ((wq[j].x >> 24) | (wq[j].y << 8))
+                                       : (kt == 2) ? ((wq[j].y >> 16) | (wq[j].z << 16))
+                                       : (wq[j].z >> 8);
+                    b0 = e2m3pair(u24 & 0xFFFu);
+                    b1 = e2m3pair((u24 >> 12) & 0xFFFu);
                 } else {
                     const uint32_t word = comp(wq[j], kt);
                     b0 = fp8pair(word & 0xFFFFu);
@@ -246,13 +256,13 @@
 #pragma unroll
                 for (int i = 0; i < T::MT; ++i) {
                     if constexpr (MODE == FP8 || MODE == BF16) mma(acc[i][j], a[i], b0, b1);
-                    else if (MODE == FP4 || (MODE == MXFP8 && (kt & 1) == 0) || (MODE == FP8G && kt == 0))
+                    else if (MODE == FP4 || ((MODE == MXFP8 || MODE == E2M3) && (kt & 1) == 0) || (MODE == FP8G && kt == 0))
                         mma0(d[i][j], a[i], b0, b1);
                     else mma(d[i][j], a[i], b0, b1);
                 }
             }
-            if constexpr (MODE == FP4 || MODE == MXFP8 || MODE == FP8G) {
-                if (MODE == FP4 || (MODE == MXFP8 && (kt & 1)) || (MODE == FP8G && kt == GS / 16 - 1)) {
+            if constexpr (MODE == FP4 || MODE == MXFP8 || MODE == E2M3 || MODE == FP8G) {
+                if (MODE == FP4 || ((MODE == MXFP8 || MODE == E2M3) && (kt & 1)) || (MODE == FP8G && kt == GS / 16 - 1)) {
                     const int blk = MODE == FP4 ? kt : kt / 2;
 #pragma unroll
                     for (int j = 0; j < T::NT; ++j) {

@@ -43,11 +43,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             } else checkpoint = try @import("core").checkpoint_identity.fullIdentity(a, io, dir);
             const config = try std.fs.path.join(a, &.{ dir, "config.json" });
             defer a.free(config);
-            const index = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-            defer a.free(index);
+            const sioq_index = try std.fs.path.join(a, &.{ dir, "model.sioq.index.json" });
+            defer a.free(sioq_index);
+            const sf_index = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
+            defer a.free(sf_index);
+            const index_hash = fileHash(io, sioq_index) catch |err| switch (err) {
+                error.FileNotFound => try fileHash(io, sf_index),
+                else => return err,
+            };
             const program = try std.process.executablePathAlloc(io, a);
             defer a.free(program);
-            return .{ .config = try fileHash(io, config), .index = try fileHash(io, index), .program = try fileHash(io, program), .checkpoint = checkpoint, .context = context, .chunk = chunk, .decode_graph = @intFromBool(@import("cuda_round_graph.zig").NS(S).enabled()), .head_sharded = @intFromBool(try @import("cuda_head.zig").enabled()), .dense_split = @intFromBool(try @import("cuda_dense_split.zig").NS(S).appliesDir(a, io, dir, 2)) };
+            return .{ .config = try fileHash(io, config), .index = index_hash, .program = try fileHash(io, program), .checkpoint = checkpoint, .context = context, .chunk = chunk, .decode_graph = @intFromBool(@import("cuda_round_graph.zig").NS(S).enabled()), .head_sharded = @intFromBool(try @import("cuda_head.zig").enabled()), .dense_split = @intFromBool(try @import("cuda_dense_split.zig").NS(S).appliesDir(a, io, dir, 2)) };
         }
 
         /// How long a rank waits for its peer: a minute, or 30 while hashing.

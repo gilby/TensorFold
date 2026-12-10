@@ -17,10 +17,10 @@ pub const fused_rows = 256; // rows from which a projection's K slices meet in o
 const bn = 64;
 const threads = 128; // WM 1 x WN 4 warps
 
-/// The packed formats (qmmf.cu Mode): FP4 with e4m3 scales a 16, e4m3 with one scale or fp32 a 64, and bf16.
-pub const Mode = enum(u3) { fp4 = 0, fp8 = 1, mxfp8 = 2, fp8g = 3, bf16 = 4 };
+/// The packed formats (qmmf.cu Mode): FP4 with e4m3 scales a 16, e4m3 with one scale or fp32 a 64, bf16, and OCP FP6 E2M3.
+pub const Mode = enum(u3) { fp4 = 0, fp8 = 1, mxfp8 = 2, fp8g = 3, bf16 = 4, e2m3 = 5 };
 
-const modes = [_]Mode{ .fp4, .fp8, .mxfp8, .fp8g, .bf16 };
+const modes = [_]Mode{ .fp4, .fp8, .mxfp8, .fp8g, .bf16, .e2m3 };
 
 fn modeIndex(mode: Mode) usize {
     return std.mem.indexOfScalar(Mode, &modes, mode).?;
@@ -30,10 +30,11 @@ fn modeIndex(mode: Mode) usize {
 pub fn sharedBytes(mode: Mode, bm: u32) u32 {
     const w: u32 = switch (mode) {
         .fp4 => bn * group / 2,
+        .e2m3 => bn * group * 3 / 4,
         .fp8, .mxfp8, .fp8g => bn * group,
         .bf16 => bn * group * 2,
     };
-    const s: u32 = if (mode == .fp4 or mode == .fp8g) bn * 4 else if (mode == .mxfp8) bn * 2 else 0;
+    const s: u32 = if (mode == .fp4 or mode == .fp8g) bn * 4 else if (mode == .mxfp8 or mode == .e2m3) bn * 2 else 0;
     const stage = (bm * group * 2 + w + s + 127) / 128 * 128;
     const partials = (bm / 16) * 2 * 4 * threads * 4;
     return @max(4 * stage, partials);
@@ -113,8 +114,8 @@ pub fn halfSymbol(comptime mode: Mode, comptime cluster: bool, comptime wide: bo
 
 /// Dynamic shared bytes of the half tile: a stage holds half the weights (and scales) of the 64-column tile's.
 pub fn halfShared(mode: Mode) u32 {
-    const w: u32 = if (mode == .bf16) 32 * group * 2 else if (mode == .fp4) 32 * group / 2 else 32 * group;
-    const s: u32 = if (mode == .mxfp8) 32 * 2 else if (mode == .fp4 or mode == .fp8g) 32 * 4 else 0;
+    const w: u32 = if (mode == .bf16) 32 * group * 2 else if (mode == .fp4) 32 * group / 2 else if (mode == .e2m3) 32 * group * 3 / 4 else 32 * group;
+    const s: u32 = if (mode == .mxfp8 or mode == .e2m3) 32 * 2 else if (mode == .fp4 or mode == .fp8g) 32 * 4 else 0;
     const stage = (16 * group * 2 + w + s + 127) / 128 * 128;
     const partials = 1 * 1 * 4 * threads * 4;
     return @max(4 * stage, partials);
@@ -135,6 +136,7 @@ pub fn halfModeIndex(mode: Mode) ?usize {
     return switch (mode) {
         .mxfp8 => 0,
         .bf16 => 1,
+        .e2m3 => 2,
         else => null,
     };
 }
@@ -181,7 +183,7 @@ pub fn promptSymbol(comptime out: Out, comptime fused: bool) [:0]const u8 {
 
 /// Large FP4, MXFP8 and BF16 grids use 128x128 prompt tiles; packed rows align to 128 columns.
 pub fn promptEligible(m: usize, w: Weight) bool {
-    return m >= prompt_rows and (w.mode == .bf16 or w.mode == .mxfp8 or w.mode == .fp4) and w.n >= 128 and
+    return m >= prompt_rows and (w.mode == .bf16 or w.mode == .mxfp8 or w.mode == .fp4 or w.mode == .e2m3) and w.n >= 128 and
         (w.k >= 512 or (w.n == 10240 and w.k == 320)) and w.npad % 128 == 0;
 }
 
@@ -196,7 +198,7 @@ pub const Lane = struct {
     f32_fns: [modes.len][7]Function,
     reduce: [2]Function, // by Out
     reduce_cols: ?Function = null, // tf_qmmf_reduce_cols (load() sets it): matmulCols' reduce into strided rows
-    half: [2][2][2]Function, // by halfModeIndex, Out, then plain / cluster
+    half: [3][2][2]Function, // by halfModeIndex, Out, then plain / cluster
     half_n: ?@import("qmmf_half.zig").Set = null, // TF_QMMF_HALF_BN: FP4, FP8 and FP8G half tiles too
     fp4_wide: ?@import("qmmf_wide.zig").Set = null,
     half_below: usize = half_below_default,
@@ -206,7 +208,7 @@ pub const Lane = struct {
     shared_down_fp4: [4]Function = undefined,
     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
     fuse_split_n: usize = 0,
-    fuse_s: [2][2][2]Function = undefined, // by halfModeIndex, Out, row tile 16 then 32: the fused form at decode rows
+    fuse_s: [3][2][2]Function = undefined, // by halfModeIndex, Out, row tile 16 then 32: the fused form at decode rows
     fuse_s_fp4: quant.FuseFp4 = undefined,
     many: [6]Function = undefined,
     prompt: ?[2][2]Function = null, // BF16: Out, then plain / fused; loadPrompt() fills it on sm_12x
@@ -238,7 +240,7 @@ pub const Lane = struct {
         }
         for (&l.reduce, reduce_symbols) |*f, name| f.* = try mod.function(name);
         l.reduce_cols = try mod.function("tf_qmmf_reduce_cols");
-        inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ false, true }, 0..) |cl, ci| {
+        inline for (.{ Mode.mxfp8, Mode.bf16, Mode.e2m3 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ false, true }, 0..) |cl, ci| {
             const f = try mod.function(halfSymbol(mode, cl, wide));
             try f.allowDynamicShared(halfShared(mode));
             l.half[mi][oi][ci] = f;
@@ -252,7 +254,7 @@ pub const Lane = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(sharedBytes(.fp4, 64));
         }
-        inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ 16, 32 }, 0..) |bm, bi| {
+        inline for (.{ Mode.mxfp8, Mode.bf16, Mode.e2m3 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ 16, 32 }, 0..) |bm, bi| {
             const f = try mod.function(symbol(mode, bm, false, true, wide));
             try f.allowDynamicShared(sharedBytes(mode, bm));
             l.fuse_s[mi][oi][bi] = f;
@@ -441,7 +443,8 @@ pub const Lane = struct {
         const hn = if (l.half_n != null) @import("qmmf_half.zig").index(w.mode) else null;
         const quarter = fp4_wide == null and w.mode == .bf16 and p.bm == 16 and !use_fused and l.half_below != 0 and l.quarter_below != 0 and l.quarter_below <= l.half_below and rows_t * ((w.n + 31) / 32) * p.sk < l.quarter_below;
         const half = fp4_wide == null and !quarter and (hm != null or hn != null) and p.bm == 16 and !use_fused and base_blocks * p.sk < l.half_below;
-        const f = if (fp4_wide) |wide| wide else if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) (if (w.mode == .bf16) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else l.prompt_quant.?[@intFromBool(w.mode == .mxfp8)][@backingInt(out)][@intFromBool(p.fused)]) else if (quarter) l.quarter[@backingInt(out)][@intFromBool(use_cluster)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(use_cluster)] else if (fs) (if (p.bm == 64) set[6] else if (hm) |i| l.fuse_s[i][@backingInt(out)][@intFromBool(p.bm == 32)] else l.fuse_s_fp4[@backingInt(out)][@intFromBool(p.bm == 32)]) else if (use_fused) set[6] else set[ti * 2 + @intFromBool(use_cluster)];
+        const pq_idx: usize = if (w.mode == .e2m3) 2 else @intFromBool(w.mode == .mxfp8);
+        const f = if (fp4_wide) |wide| wide else if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) (if (w.mode == .bf16) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else l.prompt_quant.?[pq_idx][@backingInt(out)][@intFromBool(p.fused)]) else if (quarter) l.quarter[@backingInt(out)][@intFromBool(use_cluster)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(use_cluster)] else if (fs) (if (p.bm == 64) set[6] else if (hm) |i| l.fuse_s[i][@backingInt(out)][@intFromBool(p.bm == 32)] else l.fuse_s_fp4[@backingInt(out)][@intFromBool(p.bm == 32)]) else if (use_fused) set[6] else set[ti * 2 + @intFromBool(use_cluster)];
         const cols: usize = if (fp4_wide != null or prompt) 128 else if (quarter) 16 else if (half) 32 else bn;
         const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
         var args: launch_.Args = .{};

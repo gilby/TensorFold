@@ -31,12 +31,20 @@ pub fn feed(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.S
         const taps: ?st.Ref = if (capture) .{ .buf = s.taps.? } else null;
         const rows_of: []const fwd.ImageRows = if (pictures) |p| p.chunk(base + at, base + end) else &.{};
         const hook = if (stream) |sm| std.mem.indexOfScalar(u32, sm.reuse.marks, @intCast(base + end)) != null and sm.reuse.hook != null else false;
-        if (enabled) {
+        const prof_ptr = if (self.profile_prefill) (if (self.profile) |*p| p else null) else null;
+        if (enabled and prof_ptr == null) {
             const entry = try batch.prepare(self.model.device, s);
             try fwd.run(self.model, &entry.scratch, cache, ids[at..end], .{ .taps = taps, .images = rows_of, .logits = chunks.needsLogits(end == ids.len, false, false), .flight = &entry.pieces });
             batch.submitted(entry);
             if (chunks.needsRead(end == ids.len, capture and self.sink != null, hook)) try batch.drain();
-        } else try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = taps, .images = rows_of });
+        } else {
+            const t0 = if (prof_ptr != null) @import("profile.zig").now() else 0;
+            try fwd.run(self.model, s, cache, ids[at..end], .{ .taps = taps, .images = rows_of, .profile = prof_ptr });
+            if (prof_ptr) |p| {
+                _ = p.step(@import("profile.zig").now() - t0);
+                p.report();
+            }
+        }
         if (capture) {
             const rows = end - at;
             if (self.sink) |k| try k.take(k.ptr, stream.?, .{
@@ -46,7 +54,9 @@ pub fn feed(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.S
                 .row_bytes = @intCast(st.feature_row_bytes),
                 .space = .device,
                 .dtype = .bf16,
-            }, @intCast(cache.len));
+            }, @intCast(cache.len)) else {
+                cache.fill_tap = .{ .buf = s.taps, .start = @intCast(base + at), .rows = rows, .gen = self.tap_gen };
+            }
             if (base + end == stream.?.prompt().len) {
                 if (cache.last_tap == null) {
                     cache.last_tap = try self.model.device.buffer(st.feature_row_bytes, mtl.ResourceOptions.shared);

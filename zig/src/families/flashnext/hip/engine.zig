@@ -76,6 +76,7 @@ pub const Engine = struct {
     drawer: serve.draw.Drawer,
     comm: ?hip.collective.Comm = null,
     act: model.Kind,
+    kv_q8: bool = false,
     eos: i64,
     /// Rounds replay their shape's graph unless the policy says `graphs=off`.
     graphed: bool,
@@ -125,6 +126,12 @@ pub const Engine = struct {
         e.lib = try hip.Launcher.load(&e.driver, o.policy.choices(), hip.kernels.images);
         errdefer e.lib.unload();
         e.act = if (caps.act == .f16) .f16 else .bf16;
+        // Q8_g32 QSA KV cache: explicit TF_FLASHNEXT_HIP_QSA_KV_Q8={0,1}, or auto-enabled for long-context (> 65536, e.g. 128K).
+        e.kv_q8 = e.act == .bf16 and blk: {
+            const raw = std.c.getenv("TF_FLASHNEXT_HIP_QSA_KV_Q8") orelse break :blk (o.capacity > 65536);
+            const sv = std.mem.span(raw);
+            break :blk !(std.mem.eql(u8, sv, "0") or std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
+        };
         e.stream = try hip.Stream.init(&e.driver);
         errdefer e.stream.deinit();
         e.comm = null;
@@ -263,7 +270,7 @@ pub const Engine = struct {
     pub fn caches(e: *Engine, cap: usize) !cache.Caches {
         var buf: [config.max_layers]bool = undefined;
         const m = &e.weights.model;
-        return cache.Caches.initWithTap(e.gpa, &e.driver, m.dims, try e.kinds(&buf), cap, e.act, e.eos, m.taps.ringBytes(m.dims.hidden));
+        return cache.Caches.initWithTapQ8(e.gpa, &e.driver, m.dims, try e.kinds(&buf), cap, e.act, e.eos, m.taps.ringBytes(m.dims.hidden), e.kv_q8);
     }
 
     /// Device bytes a stream takes at `cap` positions: its caches, window snapshots, the head's caches and its rows.
@@ -271,9 +278,9 @@ pub const Engine = struct {
         var buf: [config.max_layers]bool = undefined;
         const ks = e.kinds(&buf) catch return std.math.maxInt(usize);
         const m = &e.weights.model;
-        const l = cache.Layout.of(m.dims, ks, cap, e.act);
+        const l = cache.Layout.ofWith(m.dims, ks, cap, e.act, e.kv_q8);
         const extra = if (m.taps.n > 0) cache.Caches.tapBytes(m.taps.ringBytes(m.dims.hidden)) else if (m.mtp) |h| blk: {
-            const hl = cache.Layout.of(h.dims, &.{false}, cap, e.act);
+            const hl = cache.Layout.ofWith(h.dims, &.{false}, cap, e.act, false);
             break :blk hl.bytes() + hl.cinBytes() + 4;
         } else 0;
         return l.bytes() + l.windowBytes() + l.cinBytes() + extra + cache.max_window * m.dims.wide() * e.act.size();
@@ -333,7 +340,7 @@ pub const Engine = struct {
             );
         };
         if (e.weights.model.mtp) |*h| {
-            var hc = try head_mod.caches(e.gpa, &e.driver, h, @max(e.o.capacity, rows) + cache.max_window, e.act, e.eos);
+            var hc = try head_mod.cachesQ8(e.gpa, &e.driver, h, @max(e.o.capacity, rows) + cache.max_window, e.act, e.eos, false);
             defer hc.deinit(e.gpa);
             var ones = try hip.DeviceBuffer.alloc(&e.driver, rows * e.cfg.hc_count * e.act.size());
             defer ones.free();
@@ -377,9 +384,12 @@ pub const Engine = struct {
     pub fn keepDevice(e: *Engine, c: *cache.Caches, kept: usize, window_rows: usize) !void {
         const l = c.layout;
         const s = e.stream.handle;
-        const plan = if (e.weights.model.gdn) |p| p.planFor(c.id) else null;
+        const gdn_slots = e.weights.model.gdn;
+        const plan = if (gdn_slots) |p| p.planFor(c.id) else null;
         // a plan leaves the state where its window began, so a keep always runs; a one-row window wrote it back
-        if (plan) |p| {
+        if (gdn_slots != null and gdn_slots.?.active_batch and gdn_slots.?.batch != null and (try gdn_slots.?.batch.?.keepSlot(e.ops(&e.arena), c.id, kept))) {
+            // replayed via the multi-slot batch plan
+        } else if (plan) |p| {
             try p.keep(e.ops(&e.arena), kept);
         } else if (kept < window_rows) {
             for (c.linear, 0..) |linear, i| {
@@ -480,10 +490,18 @@ pub const Engine = struct {
         e.arena.reset();
         const staged = try forward.stage(&e.weights.model, &e.host, segs, true);
         // a window's plan words are written here, outside the graph its round may replay, which copies them up
-        if (e.weights.model.gdn) |s| for (segs) |g| {
-            const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;
-            try p.fill(g.c, g.tokens.len);
-        };
+        if (e.weights.model.gdn) |s| {
+            if (segs.len > 1 and s.batch != null and segs.len + 1 <= s.batch.?.max_slots) {
+                try s.batch.?.fill(segs);
+                s.active_batch = true;
+            } else {
+                s.active_batch = false;
+                for (segs) |g| {
+                    const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;
+                    try p.fill(g.c, g.tokens.len);
+                }
+            }
+        }
         const began = nowNs(e.io);
         defer e.graphs.submit_ns += @intCast(nowNs(e.io) - began);
         e.graphs.rounds += 1;
@@ -568,8 +586,7 @@ fn nowNs(io: std.Io) i96 {
 
 /// The checkpoint index's weight_map, read from `dir` (the answer and everything it points at live on `a`).
 fn weightMapOf(a: std.mem.Allocator, io: std.Io, dir: []const u8) !std.json.ObjectMap {
-    const path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26));
+    const bytes = try core.safetensors.index.readIndexRequired(a, io, dir);
     const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
     return core.safetensors.index.weightMap(doc);
 }

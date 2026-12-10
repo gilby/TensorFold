@@ -70,6 +70,20 @@ const Owned = struct { buf: hip.DeviceBuffer, ctx: Ctx };
 /// Wall time the drafter's calls took (each ends on the host; a hold waits for its drafts).
 pub const Times = struct { absorbs: usize = 0, absorb_ns: u64 = 0, holds: usize = 0, hold_ns: u64 = 0 };
 
+const FrameKey = struct { streams: u16, block: u16, vocab_n: u32 };
+const FrameGraphs = hip.graph_cache.Cache(FrameKey, void);
+
+/// Default DFlash2 draft lm_head prefix vocab limit (TF_HIP_DFLASH_DRAFT_VOCAB, 0 = full target vocab).
+/// Target verification always uses the full target lm_head (0-byte greedy parity).
+fn draftVocabCap(full_n: u32) u32 {
+    const raw = std.c.getenv("TF_HIP_DFLASH_DRAFT_VOCAB") orelse return @min(full_n, 32768);
+    const s = std.mem.span(raw);
+    if (s.len == 0) return @min(full_n, 32768);
+    const v = std.fmt.parseInt(u32, s, 10) catch return @min(full_n, 32768);
+    if (v == 0 or v >= full_n) return full_n;
+    return v;
+}
+
 pub const Draft = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -82,6 +96,8 @@ pub const Draft = struct {
     layout: frame.Layout,
     scalars: hip.HostBuffer,
     scalars_dev: hip.DeviceBuffer,
+    graphs: FrameGraphs,
+    draft_vocab: u32,
     /// An absorb's positions went up and the stream has not been waited on since.
     queued: bool = false,
     /// One zero tap row: what the warmups absorb.
@@ -118,10 +134,13 @@ pub const Draft = struct {
             .layout = frame.Layout.of(c, streams),
             .scalars = undefined,
             .scalars_dev = undefined,
+            .graphs = FrameGraphs.init(gpa),
+            .draft_vocab = draftVocabCap(t.head.n),
             .blank = undefined,
             .logits = &.{},
             .projected = &.{},
         };
+        errdefer d.graphs.deinit();
         d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c));
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);
@@ -152,6 +171,10 @@ pub const Draft = struct {
             q.* = @min(q.*, ms(io, t0));
         };
         d.step_ms = stepMs(quickest[0], quickest[1], c.block);
+        std.log.info(
+            "dflash2 hip: draft_vocab={d}/{d}, hold1={d:.2}ms, hold{d}={d:.2}ms, step_ms={d:.3}ms, graphs={d}",
+            .{ d.draft_vocab, t.head.n, quickest[0], c.block - 1, quickest[1], d.step_ms, d.graphs.captured },
+        );
         owned.ctx.clear();
         try d.pool.append(gpa, owned);
         d.times = .{};
@@ -166,6 +189,7 @@ pub const Draft = struct {
         for (d.pool.items) |o| d.drop(o);
         d.pool.deinit(d.gpa);
         d.arena.deinit();
+        d.graphs.deinit();
         d.blank.free();
         d.scalars_dev.free();
         d.scalars.free();
@@ -197,7 +221,7 @@ pub const Draft = struct {
         });
         const most = arena.peak;
         arena.reset();
-        _ = try frame.forward(o, d.net(), d.layout, fake, d.frame_streams, d.c.block);
+        _ = try frame.forward(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, 0);
         return @max(most, arena.peak);
     }
 
@@ -319,12 +343,49 @@ pub const Draft = struct {
             try hip.raw.upload(d.scalars_dev, l.mask, st[l.mask..][0 .. 4 * B], s);
         }
         try hip.raw.upload(d.scalars_dev, l.segs, st[l.segs..][0 .. @sizeOf(context.Segment) * items.len], s);
-        d.arena.reset();
-        const out = try frame.forward(d.t.ops(&d.arena), d.net(), l, d.scalars_dev.base(), items.len, block);
+        var vocab_n: u32 = d.draft_vocab;
+        if (vocab_n < d.t.head.n) {
+            for (items) |it| {
+                if (it.pending >= vocab_n) {
+                    vocab_n = d.t.head.n;
+                    break;
+                }
+            }
+        }
         const rows = items.len * (block - 1);
-        try d.fetch(l.top_ids, out.top_ids, 4 * rows * c.topk);
-        try d.fetch(l.top_vals, out.top_vals, 2 * rows * c.topk);
-        try d.fetch(l.hp, out.hp, 2 * rows * c.rank);
+        const key: FrameKey = .{ .streams = @intCast(items.len), .block = @intCast(block), .vocab_n = vocab_n };
+        const entry = try d.graphs.find(key);
+        const RunCtx = struct {
+            d: *Draft,
+            streams: usize,
+            block: usize,
+            vocab_n: u32,
+            rows: usize,
+            fn run(ctx: @This()) anyerror!void {
+                ctx.d.arena.reset();
+                const out = try frame.forward(ctx.d.t.ops(&ctx.d.arena), ctx.d.net(), ctx.d.layout, ctx.d.scalars_dev.base(), ctx.streams, ctx.block, ctx.vocab_n);
+                try ctx.d.fetch(ctx.d.layout.top_ids, out.top_ids, 4 * ctx.rows * ctx.d.c.topk);
+                try ctx.d.fetch(ctx.d.layout.top_vals, out.top_vals, 2 * ctx.rows * ctx.d.c.topk);
+                try ctx.d.fetch(ctx.d.layout.hp, out.hp, 2 * ctx.rows * ctx.d.c.rank);
+            }
+        };
+        const rctx: RunCtx = .{ .d = d, .streams = items.len, .block = block, .vocab_n = vocab_n, .rows = rows };
+        if (entry.state == .ready) {
+            try entry.exec.?.launchOn(d.t.stream);
+            d.graphs.replayed += 1;
+        } else if (entry.state == .seen and d.graphs.rounds > 0) {
+            if (try FrameGraphs.record(d.t.stream, rctx, RunCtx.run)) |rec| {
+                try d.graphs.keep(entry, rec.graph, d.t.stream, {});
+                try entry.exec.?.launchOn(d.t.stream);
+                d.graphs.replayed += 1;
+            } else {
+                d.graphs.revoke(entry);
+                try RunCtx.run(rctx);
+            }
+        } else {
+            try RunCtx.run(rctx);
+        }
+        d.graphs.rounds += 1;
         try d.t.stream.synchronize();
         d.queued = false;
         const top_ids = std.mem.bytesAsSlice(u32, st[l.top_ids..][0 .. 4 * rows * c.topk]);
@@ -383,8 +444,15 @@ pub const Draft = struct {
     fn factsFn(p: *anyopaque) dr.Facts {
         const d = cast(p);
         const costs = d.costs[0..d.n_costs];
+        var max_depth: usize = d.c.block - 1;
+        if (std.c.getenv("TF_HIP_DFLASH_MAX_DEPTH")) |raw| {
+            const s = std.mem.span(raw);
+            if (std.fmt.parseInt(usize, s, 10)) |v| {
+                if (v >= 1 and v < max_depth) max_depth = v;
+            } else |_| {}
+        }
         return .{
-            .depth = @intCast(d.c.block - 1),
+            .depth = @intCast(max_depth),
             .step_ms = d.step_ms,
             .prior = d.t.prior,
             .batched = d.frame_streams > 1,

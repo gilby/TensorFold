@@ -27,6 +27,107 @@ __device__ float fn_block_sum(float v, float* scratch) {
     return total;
 }
 
+// Vectorized BF16 helpers: 4 contiguous BF16 values packed in uint2 (8 bytes = 1 coalesced load/store).
+__device__ __forceinline__ float4 load_bf16x4(const uint16_t* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    return make_float4(bf16_to_float(static_cast<uint16_t>(u.x)),
+                       bf16_to_float(static_cast<uint16_t>(u.x >> 16)),
+                       bf16_to_float(static_cast<uint16_t>(u.y)),
+                       bf16_to_float(static_cast<uint16_t>(u.y >> 16)));
+}
+
+__device__ __forceinline__ void store_bf16x4(uint16_t* p, float4 v) {
+    const uint32_t lo = static_cast<uint32_t>(float_to_bf16(v.x)) | (static_cast<uint32_t>(float_to_bf16(v.y)) << 16);
+    const uint32_t hi = static_cast<uint32_t>(float_to_bf16(v.z)) | (static_cast<uint32_t>(float_to_bf16(v.w)) << 16);
+    *reinterpret_cast<uint2*>(p) = make_uint2(lo, hi);
+}
+
+// 0-ULP bit-exact 2-token/512-thread HC norm (gufo #1829 HcCombineVec4):
+// Matches tf_fn_hc_norm (1024-thread, 32-wave reduction) bit-for-bit by having each of the 8 waves per half-block
+// process 4 original 32-thread waves (128-byte coalesced loads) and storing into scratch[half][4*wave + q].
+// Both 256-thread halves read the exact same scale[s * dims + d] simultaneously in L1 cache.
+template <int kHalves>
+__device__ __forceinline__ void hc_norm_vec4_body(const void* h, const void* branch, const void* inject, void* h_out,
+                                                  void* x_out, const float* scale, int rows, int streams, int dims,
+                                                  float eps) {
+    __shared__ float scratch[kHalves][32];
+    const int tx = threadIdx.x & 255;
+    const int half = threadIdx.x >> 8;
+    const int lane = tx & 31;
+    const int wave = tx >> 5;
+    const int r_raw = blockIdx.y * kHalves + half;
+    const bool live_tok = r_raw < rows;
+    const int r = live_tok ? r_raw : rows - 1;
+    const uint16_t* h16 = static_cast<const uint16_t*>(h);
+    const uint16_t* b16 = static_cast<const uint16_t*>(branch);
+    const uint16_t* inj16 = static_cast<const uint16_t*>(inject);
+    uint16_t* ho16 = static_cast<uint16_t*>(h_out);
+    uint16_t* xo16 = static_cast<uint16_t*>(x_out);
+
+    // Preload branch values once per token for all 4 streams (dims <= 4096 => at most 4 steps of 1024).
+    float bv[4][4];
+    if (b16 != nullptr) {
+        const long long brow = static_cast<long long>(r) * dims;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int ot = (wave * 4 + q) * 32 + lane;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = ot + j * 1024;
+                bv[q][j] = (d < dims) ? bf16_to_float(b16[brow + d]) : 0.f;
+            }
+        }
+    }
+    for (int s = blockIdx.x; s < streams; s += gridDim.x) {
+        const long long base = (static_cast<long long>(r) * streams + s) * dims;
+        const float g = b16 != nullptr ? bf16_to_float(inj16[static_cast<long long>(r) * streams + s]) : 0.f;
+        float v[4][4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int ot = (wave * 4 + q) * 32 + lane;
+            float wsum = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = ot + j * 1024;
+                if (d >= dims) { v[q][j] = 0.f; continue; }
+                float x = bf16_to_float(h16[base + d]);
+                if (b16 != nullptr) x = rounded(x + rounded(bv[q][j] * g, 2), 2);
+                v[q][j] = x;
+                wsum += x * x;
+            }
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) wsum += __shfl_xor(wsum, mask, 32);
+            if (lane == 0) scratch[half][wave * 4 + q] = wsum;
+        }
+        __syncthreads();
+        float total = 0.f;
+#pragma unroll
+        for (int ow = 0; ow < 32; ++ow) total += scratch[half][ow];
+        const float rinv = rsqrtf(total / static_cast<float>(dims) + eps);
+        const float* sc = scale + static_cast<long long>(s) * dims;
+        if (live_tok) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int ot = (wave * 4 + q) * 32 + lane;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int d = ot + j * 1024;
+                    if (d >= dims) continue;
+                    if (ho16 != nullptr) ho16[base + d] = float_to_bf16(v[q][j]);
+                    xo16[base + d] = float_to_bf16((v[q][j] * rinv) * sc[d]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+tf_fn_hc_norm_vec2(const void* h, const void* branch, const void* inject, void* h_out, void* x_out, const float* scale,
+                   int rows, int streams, int dims, float eps) {
+    hc_norm_vec4_body<2>(h, branch, inject, h_out, x_out, scale, rows, streams, dims, eps);
+}
+
 // Block (x, r): for streams s = x, x + gridDim.x, ...: h_s += round(branch * inject[s]) (tp: `world` fp32 shares,
 // summed in order), then x = h rinv scale. A block takes all of a row's streams on a grid one wide, so the branch's
 // shares are read once a row; each stream keeps its own thread-to-value map and sum tree, so its bits do not depend
@@ -152,6 +253,31 @@ extern "C" __global__ void tf_fn_hc_mix(const float* g, const void* x, void* mix
         total += rounded(gate * load(x, kind, at), kind);
     }
     store(mixed, kind, i, total / static_cast<float>(streams));
+}
+
+// 4-wide vectorized BF16 tf_fn_hc_mix: 0-ULP bit-exact with tf_fn_hc_mix, 4x fewer memory transactions.
+extern "C" __global__ void tf_fn_hc_mix_bf16x4(const float* g, const void* x, void* mixed, int rows, int streams,
+                                               int dims) {
+    const long long vi = gid();
+    const int nvec = dims >> 2;
+    if (vi >= static_cast<long long>(rows) * nvec) return;
+    const long long r = vi / nvec;
+    const int d4 = static_cast<int>(vi - r * nvec) << 2;
+    const uint16_t* x16 = static_cast<const uint16_t*>(x);
+    uint16_t* m16 = static_cast<uint16_t*>(mixed);
+    float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int s = 0; s < streams; ++s) {
+        const long long at = (r * streams + s) * dims + d4;
+        const float4 gv = *reinterpret_cast<const float4*>(g + at);
+        const float4 xv = load_bf16x4(x16 + at);
+        total.x += rounded(rounded(sigmoid(rounded(gv.x, 2)), 2) * xv.x, 2);
+        total.y += rounded(rounded(sigmoid(rounded(gv.y, 2)), 2) * xv.y, 2);
+        total.z += rounded(rounded(sigmoid(rounded(gv.z, 2)), 2) * xv.z, 2);
+        total.w += rounded(rounded(sigmoid(rounded(gv.w, 2)), 2) * xv.w, 2);
+    }
+    const float inv = 1.f / static_cast<float>(streams);
+    store_bf16x4(m16 + (vi << 2),
+                 make_float4(total.x * inv, total.y * inv, total.z * inv, total.w * inv));
 }
 
 // Block (s, r): gated = sigmoid(signed sqrt(k . q / sqrt(dims))) v, k and q normed; normed is the conv input.

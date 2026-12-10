@@ -38,7 +38,7 @@ struct MlxDecoder {
         return static_cast<Idx>(a.k) * BITS / 32;
     }
 
-    // A chunk is BITS words: 16-byte loads when BITS % 4 == 0 and WIDE, 8-byte when even, else by word.
+    // A chunk is BITS words: 16-byte loads when BITS % 4 == 0 and WIDE, 12-byte uint3 for BITS == 6, 8-byte when even, else by word.
     template <bool WIDE>
     __device__ static void load(const uint32_t* src, uint32_t (&w)[BITS]) {
         if constexpr (WIDE && BITS % 4 == 0) {
@@ -50,6 +50,15 @@ struct MlxDecoder {
                 w[4 * i + 2] = v.z;
                 w[4 * i + 3] = v.w;
             }
+        } else if constexpr (WIDE && BITS == 6) {
+            const uint3 v0 = reinterpret_cast<const uint3*>(src)[0];
+            const uint3 v1 = reinterpret_cast<const uint3*>(src)[1];
+            w[0] = v0.x;
+            w[1] = v0.y;
+            w[2] = v0.z;
+            w[3] = v1.x;
+            w[4] = v1.y;
+            w[5] = v1.z;
         } else if constexpr (WIDE && BITS % 2 == 0) {
 #pragma unroll
             for (int i = 0; i < BITS / 2; ++i) {
@@ -153,8 +162,8 @@ struct MlxDecoder {
 
     // ---- the decode stream tile: a lane owns a 32-code chunk, its pairs are made with a few bit operations ----
 
-    // Bytes the chunk's loads are aligned to when they are wide (16 for 4-word multiples, 8 for even, else by word).
-    static constexpr int kWideBytes = BITS % 4 == 0 ? 16 : BITS % 2 == 0 ? 8 : 4;
+    // Bytes the chunk's loads are aligned to when they are wide (16 for 4-word multiples, 4 for 6-bit uint3, 8 for even, else 4).
+    static constexpr int kWideBytes = BITS % 4 == 0 ? 16 : BITS == 6 ? 4 : BITS % 2 == 0 ? 8 : 4;
 
     // Whether every chunk of the words is wide-aligned: the words and the row stride are.
     __device__ static bool wide_aligned(const Args& a) {

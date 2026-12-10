@@ -117,7 +117,7 @@ pub fn absorb(o: Ops, net: Net, k: Chunk) !void {
 pub const Out = struct { top_ids: u64, top_vals: u64, hp: u64 };
 
 /// One frame of `streams` streams, `block` rows each (2 to the config's), over the scalars at `dev`: candidates.
-pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usize) !Out {
+pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usize, vocab_limit: u32) !Out {
     const c = net.c;
     if (block < 2 or block > c.block) return error.BadDraftFrame;
     const B = streams * block;
@@ -181,10 +181,12 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
     const masked = try take(o, net.act, rows * hd);
     try dops.maskRows(o, h, masked, streams, hd, block);
     try o.rms(masked, net.w.final_norm, x, rows, hd, c.eps);
-    const logits = try o.project(x, net.m.head, rows, false);
+    var head_mat = net.m.head;
+    if (vocab_limit > 0 and vocab_limit < head_mat.n) head_mat.n = vocab_limit;
+    const logits = try o.project(x, head_mat, rows, false);
     const top_ids = try o.arena.of(i32, rows * c.topk);
     const top_vals = try o.arena.of(u16, rows * c.topk);
-    try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
+    try o.topkRows(logits, rows, head_mat.n, dev + l.ks, c.topk, top_ids, top_vals);
     const hp = try o.project(x, net.w.selector, rows, false);
     return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp.ptr };
 }
@@ -218,7 +220,7 @@ test "a frame refuses a block under two rows or past the config's, before it tak
     var l: Layout = undefined;
     l.ids = 0;
     for ([_]usize{ 0, 1, 9, 16 }) |block| {
-        try std.testing.expectError(error.BadDraftFrame, forward(o, net, l, 1 << 40, 2, block));
+        try std.testing.expectError(error.BadDraftFrame, forward(o, net, l, 1 << 40, 2, block, 0));
         try std.testing.expectEqual(@as(usize, 0), arena.peak);
     }
 }

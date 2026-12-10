@@ -9,7 +9,7 @@ const Dims = model.Dims;
 pub const max_window = 8;
 
 /// Where the bytes of one sparse layer's caches start, and their strides.
-pub const SparseView = struct { k: u64, v: u64, raw: u64, pooled: u64 };
+pub const SparseView = struct { k: u64, v: u64, ks: u64 = 0, vs: u64 = 0, raw: u64, pooled: u64 };
 
 /// Where one DeltaNet layer's conv tail (fp32 (taps - 1, channels)) and recurrent state (fp32) live.
 pub const LinearView = struct { conv: u64, state: u64 };
@@ -19,7 +19,9 @@ pub const Layout = struct {
     linear: usize,
     act: usize,
     cap: usize,
+    kv_q8: bool = false,
     kv_bytes: usize,
+    kv_scale_bytes: usize = 0,
     raw_bytes: usize,
     pooled_bytes: usize,
     conv_bytes: usize,
@@ -32,16 +34,25 @@ pub const Layout = struct {
     ratio: usize,
 
     pub fn of(d: Dims, kinds: []const bool, cap: usize, act: model.Kind) Layout {
+        return ofWith(d, kinds, cap, act, false);
+    }
+
+    pub fn ofWith(d: Dims, kinds: []const bool, cap: usize, act: model.Kind, kv_q8: bool) Layout {
         var sparse: usize = 0;
         for (kinds) |linear| sparse += @intFromBool(!linear);
         const a = act.size();
         const blocks = cap / d.index_ratio + 1;
+        const use_q8 = kv_q8 and d.head_dim % 32 == 0;
+        const kv_bytes = if (use_q8) d.kv_heads * cap * d.head_dim else d.kv_heads * cap * d.head_dim * a;
+        const kv_scale_bytes = if (use_q8) d.kv_heads * cap * (d.head_dim / 32) * 2 else 0;
         return .{
             .sparse = sparse,
             .linear = kinds.len - sparse,
             .act = a,
             .cap = cap,
-            .kv_bytes = d.kv_heads * cap * d.head_dim * a,
+            .kv_q8 = use_q8,
+            .kv_bytes = kv_bytes,
+            .kv_scale_bytes = kv_scale_bytes,
             .raw_bytes = cap * d.index_dim * a,
             .pooled_bytes = blocks * d.index_dim * a,
             .conv_bytes = (d.conv - 1) * d.convWidth() * 4,
@@ -56,7 +67,7 @@ pub const Layout = struct {
     }
 
     fn sparseBytes(l: Layout) usize {
-        return 2 * l.kv_bytes + l.raw_bytes + l.pooled_bytes;
+        return 2 * (l.kv_bytes + l.kv_scale_bytes) + l.raw_bytes + l.pooled_bytes;
     }
 
     fn linearBytes(l: Layout) usize {
@@ -75,8 +86,11 @@ pub const Layout = struct {
 
     /// Bytes of the state after `at` positions: the sparse layers' first `at` rows, the rest whole.
     pub fn stateBytes(l: Layout, at: usize) usize {
-        const sparse_rows = 2 * l.kv_heads * at * l.head_dim * l.act + at * l.index_dim * l.act +
-            at / l.ratio * l.index_dim * l.act;
+        const kv_row = if (l.kv_q8)
+            l.kv_heads * at * l.head_dim + l.kv_heads * at * (l.head_dim / 32) * 2
+        else
+            l.kv_heads * at * l.head_dim * l.act;
+        const sparse_rows = 2 * kv_row + at * l.index_dim * l.act + at / l.ratio * l.index_dim * l.act;
         return l.sparse * sparse_rows + l.linear * l.linearBytes() + l.tail_bytes;
     }
 
@@ -121,7 +135,20 @@ pub const Caches = struct {
         act: model.Kind,
         eos: i64,
     ) !Caches {
-        const layout = Layout.of(dims, kinds, cap, act);
+        return initQ8(gpa, d, dims, kinds, cap, act, eos, false);
+    }
+
+    pub fn initQ8(
+        gpa: std.mem.Allocator,
+        d: *const hip.Runtime,
+        dims: Dims,
+        kinds: []const bool,
+        cap: usize,
+        act: model.Kind,
+        eos: i64,
+        kv_q8: bool,
+    ) !Caches {
+        const layout = Layout.ofWith(dims, kinds, cap, act, kv_q8);
         const slot = try gpa.alloc(usize, kinds.len);
         errdefer gpa.free(slot);
         var counts: [2]usize = .{ 0, 0 };
@@ -173,7 +200,21 @@ pub const Caches = struct {
         eos: i64,
         tap_ring_bytes: usize,
     ) !Caches {
-        var c = try init(gpa, d, dims, kinds, cap, act, eos);
+        return initWithTapQ8(gpa, d, dims, kinds, cap, act, eos, tap_ring_bytes, false);
+    }
+
+    pub fn initWithTapQ8(
+        gpa: std.mem.Allocator,
+        d: *const hip.Runtime,
+        dims: Dims,
+        kinds: []const bool,
+        cap: usize,
+        act: hip.ops.Kind,
+        eos: i64,
+        tap_ring_bytes: usize,
+        kv_q8: bool,
+    ) !Caches {
+        var c = try initQ8(gpa, d, dims, kinds, cap, act, eos, kv_q8);
         errdefer c.deinit(gpa);
         if (tap_ring_bytes > 0) try c.attachTap(d, tap_ring_bytes);
         return c;
@@ -205,6 +246,17 @@ pub const Caches = struct {
     pub fn sparse(c: *const Caches, layer: usize) SparseView {
         const l = c.layout;
         const at = c.mem.base() + c.slot[layer] * l.sparseBytes();
+        if (l.kv_q8) {
+            const kv_total = l.kv_bytes + l.kv_scale_bytes;
+            return .{
+                .k = at,
+                .ks = at + l.kv_bytes,
+                .v = at + kv_total,
+                .vs = at + kv_total + l.kv_bytes,
+                .raw = at + 2 * kv_total,
+                .pooled = at + 2 * kv_total + l.raw_bytes,
+            };
+        }
         return .{
             .k = at,
             .v = at + l.kv_bytes,

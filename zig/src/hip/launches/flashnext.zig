@@ -21,11 +21,13 @@ const cdiv = util.cdiv;
 
 pub const Fns = struct {
     hc_norm: Function,
+    hc_norm_vec2: Function,
     hc_gates: Function,
     rms_wide: Function,
     rms_wide_waves: Function,
     rms_wide_apply: Function,
     hc_mix: Function,
+    hc_mix_bf16x4: Function,
     ple_gate: Function,
     ple_conv: Function,
     ngram_ids: Function,
@@ -34,16 +36,21 @@ pub const Fns = struct {
     idx_select: Function,
     sparse_parts: [3]Function, // groups of up to 6, up to 8, and up to 12 query heads
     sparse_lanes: [3][2]Function, // the same sums from fp16 and bf16 caches, a lane a key and several heads
+    sparse_lanes_q8: [3]Function, // Q8_g32 variant of sparse_lanes
+    sparse_flash_wmma_bf16: Function,
+    sparse_flash_wmma_q8: Function,
     sparse_merge: Function,
 
     pub fn load(m: Module) Error!Fns {
         return .{
             .hc_norm = try m.function("tf_fn_hc_norm"),
+            .hc_norm_vec2 = try m.function("tf_fn_hc_norm_vec2"),
             .hc_gates = try m.function("tf_fn_hc_gates"),
             .rms_wide = try m.function("tf_fn_rms_wide"),
             .rms_wide_waves = try m.function("tf_fn_rms_wide_waves"),
             .rms_wide_apply = try m.function("tf_fn_rms_wide_apply"),
             .hc_mix = try m.function("tf_fn_hc_mix"),
+            .hc_mix_bf16x4 = try m.function("tf_fn_hc_mix_bf16x4"),
             .ple_gate = try m.function("tf_fn_ple_gate"),
             .ple_conv = try m.function("tf_fn_ple_conv"),
             .ngram_ids = try m.function("tf_fn_ngram_ids"),
@@ -56,6 +63,13 @@ pub const Fns = struct {
                 .{ try m.function("tf_fn_sparse_lanes8_f16"), try m.function("tf_fn_sparse_lanes8_bf16") },
                 .{ try m.function("tf_fn_sparse_lanes12_f16"), try m.function("tf_fn_sparse_lanes12_bf16") },
             },
+            .sparse_lanes_q8 = .{
+                try m.function("tf_fn_sparse_lanes6_q8"),
+                try m.function("tf_fn_sparse_lanes8_q8"),
+                try m.function("tf_fn_sparse_lanes12_q8"),
+            },
+            .sparse_flash_wmma_bf16 = try m.function("tf_fn_sparse_flash_wmma_bf16"),
+            .sparse_flash_wmma_q8 = try m.function("tf_fn_sparse_flash_wmma_q8"),
             .sparse_merge = try m.function("tf_fn_sparse_merge"),
         };
     }
@@ -103,6 +117,24 @@ pub fn hcNormShares(
     s: S,
 ) Error!void {
     if (dims > most_dims) return util.invalid("hcNorm");
+    // gufo #1829 2-token/512-thread vectorized HC norm for prefill (rows >= 32 fills all 40 CUs);
+    // decode/verify (rows < 32) keeps the wide 1024-thread multi-block layout for full CU occupancy + 0-ULP parity.
+    if (kind == 2 and world == 0 and @rem(dims, 4) == 0 and rows >= 32) {
+        var av: Args = .{};
+        inline for (.{
+            ad(h),
+            ad(branch),
+            ad(inject),
+            ad(h_out),
+            ad(x_out),
+            ad(scale),
+            rows,
+            streams,
+            dims,
+            eps,
+        }) |v| try av.add(v);
+        return l.go(l.fnx.hc_norm_vec2, dim(1, cdiv(rows, 2), 1), dim(512, 1, 1), 0, s, &av);
+    }
     var a: Args = .{};
     inline for (.{
         ad(h),
@@ -191,6 +223,11 @@ pub fn hcMix(
     dims: c_int,
     s: S,
 ) Error!void {
+    if (kind == 2 and @rem(dims, 4) == 0) {
+        var av: Args = .{};
+        inline for (.{ ad(g), ad(x), ad(mixed), rows, streams, dims }) |v| try av.add(v);
+        return l.flat(l.fnx.hc_mix_bf16x4, @as(i64, rows) * @divExact(dims, 4), s, &av);
+    }
     var a: Args = .{};
     inline for (.{ ad(g), ad(x), ad(mixed), kind, rows, streams, dims }) |v| try a.add(v);
     try l.flat(l.fnx.hc_mix, @as(i64, rows) * dims, s, &a);
@@ -588,6 +625,89 @@ fn sparseWith(
     var b: Args = .{};
     inline for (.{ ad(parts_o), ad(parts_ms), ad(out), heads, dims, parts }) |x| try b.add(x);
     try l.go(l.fnx.sparse_merge, dim(heads, rows, 1), dim(256, 1, 1), 0, s, &b);
+}
+
+/// Q8_g32 sparse attention (int8_t K/V + f16 scale per 32 dims) + sparse_merge.
+pub fn sparseAttentionQ8(
+    l: *const Launcher,
+    q: CF,
+    k: C,
+    ks: C,
+    v: C,
+    vs: C,
+    ids: CI,
+    id_stride: i64,
+    count: CI,
+    sparse: CI,
+    parts_o: F,
+    parts_ms: F,
+    out: F,
+    rows: c_int,
+    heads: c_int,
+    kv_heads: c_int,
+    dims: c_int,
+    cap: i64,
+    scale: f32,
+    parts: c_int,
+    s: S,
+) Error!void {
+    if (dims > 256 or @rem(dims, 32) != 0 or @rem(heads, kv_heads) != 0 or @divExact(heads, kv_heads) > 12)
+        return util.invalid("sparseAttentionQ8");
+    const wide = sparseBucket(heads, kv_heads);
+    var c: Args = .{};
+    inline for (.{
+        ad(q),
+        ad(k),
+        ad(ks),
+        ad(v),
+        ad(vs),
+        ad(ids),
+        id_stride,
+        ad(count),
+        ad(sparse),
+        ad(parts_o),
+        ad(parts_ms),
+        heads,
+        kv_heads,
+        dims,
+        cap,
+        scale,
+        parts,
+    }) |x| try c.add(x);
+    try l.go(l.fnx.sparse_lanes_q8[wide], dim(kv_heads, rows, parts), dim(256, 1, 1), 0, s, &c);
+    var b: Args = .{};
+    inline for (.{ ad(parts_o), ad(parts_ms), ad(out), heads, dims, parts }) |x| try b.add(x);
+    try l.go(l.fnx.sparse_merge, dim(heads, rows, 1), dim(256, 1, 1), 0, s, &b);
+}
+
+/// 2-head x 2-dim-half Wave32 BF16 WMMA FlashAttention for dense causal QSA prefill (dims=256).
+pub fn sparseFlashWmma(
+    l: *const Launcher,
+    q: CF,
+    k: C,
+    ks: C,
+    v: C,
+    vs: C,
+    out: F,
+    rows: c_int,
+    start_pos: c_int,
+    heads: c_int,
+    kv_heads: c_int,
+    cap: i64,
+    scale: f32,
+    is_q8: bool,
+    s: S,
+) Error!void {
+    const group = @divExact(heads, kv_heads);
+    const quads = @divTrunc(group + 3, 4);
+    var a: Args = .{};
+    if (is_q8) {
+        inline for (.{ ad(q), ad(k), ad(ks), ad(v), ad(vs), ad(out), rows, start_pos, heads, kv_heads, cap, scale }) |x| try a.add(x);
+        try l.go(l.fnx.sparse_flash_wmma_q8, dim(cdiv(rows, 16), kv_heads * quads, 1), dim(256, 1, 1), 0, s, &a);
+    } else {
+        inline for (.{ ad(q), ad(k), ad(v), ad(out), rows, start_pos, heads, kv_heads, cap, scale }) |x| try a.add(x);
+        try l.go(l.fnx.sparse_flash_wmma_bf16, dim(cdiv(rows, 16), kv_heads * quads, 1), dim(256, 1, 1), 0, s, &a);
+    }
 }
 
 test "sparseBucket selects group-6, group-8, and group-12 specializations" {

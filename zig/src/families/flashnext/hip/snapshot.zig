@@ -50,16 +50,23 @@ const Region = struct { offset: usize, len: usize };
 fn regions(c: *const cache.Caches, at: usize, ratio: usize, out: *std.ArrayList(Region), gpa: std.mem.Allocator) !void {
     const l = c.layout;
     const kv_heads = l.kv_heads;
-    const hd_bytes = l.head_dim * l.act;
+    const hd_bytes = if (l.kv_q8) l.head_dim else l.head_dim * l.act;
+    const hs_bytes = if (l.kv_q8) (l.head_dim / 32) * 2 else 0;
+    const kv_total = l.kv_bytes + l.kv_scale_bytes;
     const di_bytes = l.index_dim * l.act;
     var base: usize = 0;
     for (0..l.sparse) |_| {
-        for (0..2) |kv| for (0..kv_heads) |h| {
-            try out.append(gpa, .{ .offset = base + kv * l.kv_bytes + h * l.cap * hd_bytes, .len = at * hd_bytes });
-        };
-        try out.append(gpa, .{ .offset = base + 2 * l.kv_bytes, .len = at * di_bytes });
-        try out.append(gpa, .{ .offset = base + 2 * l.kv_bytes + l.raw_bytes, .len = at / ratio * di_bytes });
-        base += 2 * l.kv_bytes + l.raw_bytes + l.pooled_bytes;
+        for (0..2) |kv| {
+            for (0..kv_heads) |h| {
+                try out.append(gpa, .{ .offset = base + kv * kv_total + h * l.cap * hd_bytes, .len = at * hd_bytes });
+            }
+            if (l.kv_q8) for (0..kv_heads) |h| {
+                try out.append(gpa, .{ .offset = base + kv * kv_total + l.kv_bytes + h * l.cap * hs_bytes, .len = at * hs_bytes });
+            };
+        }
+        try out.append(gpa, .{ .offset = base + 2 * kv_total, .len = at * di_bytes });
+        try out.append(gpa, .{ .offset = base + 2 * kv_total + l.raw_bytes, .len = at / ratio * di_bytes });
+        base += 2 * kv_total + l.raw_bytes + l.pooled_bytes;
     }
     try out.append(gpa, .{ .offset = base, .len = l.bytes() - base });
 }

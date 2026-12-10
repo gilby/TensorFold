@@ -120,8 +120,16 @@ pub fn admitWithTfq6(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *const con
 }
 
 fn readIndex(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
-    const path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26));
+    for ([_][]const u8{ "model.sioq.index.json", "model.safetensors.index.json" }) |name| {
+        const path = try std.fs.path.join(a, &.{ dir, name });
+        if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26))) |text| {
+            return text;
+        } else |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        }
+    }
+    return error.FileNotFound;
 }
 
 /// The bytes and activation support this rank's card grants a plan.
@@ -386,6 +394,24 @@ pub fn open(
             own.costs = .{};
         };
         for (own.costs.window[0..own.costs.windows]) |c| d.setCost(c.width, c.ms);
+        if (own.costs.windows > 0) {
+            std.log.info("dflash2 target window ms: w1={d:.2} w2={d:.2} w4={d:.2} w8={d:.2}", .{
+                own.costs.window[0].ms,
+                if (own.costs.windows > 1) own.costs.window[1].ms else 0.0,
+                if (own.costs.windows > 3) own.costs.window[3].ms else 0.0,
+                if (own.costs.windows > 7) own.costs.window[7].ms else 0.0,
+            });
+        }
+        if (own.costs.shareds > 0) {
+            std.log.info("dflash2 target shared ms: s0({d})={d:.2} s1({d})={d:.2} s_last({d})={d:.2}", .{
+                own.costs.shared[0].width,
+                own.costs.shared[0].ms,
+                if (own.costs.shareds > 1) own.costs.shared[1].width else 0,
+                if (own.costs.shareds > 1) own.costs.shared[1].ms else 0.0,
+                own.costs.shared[own.costs.shareds - 1].width,
+                own.costs.shared[own.costs.shareds - 1].ms,
+            });
+        }
     }
     var facts = own.fx.facts();
     facts_mod.applyCosts(&facts, &own.costs);

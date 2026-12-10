@@ -173,8 +173,8 @@ pub const Fx = struct {
         const drafting = e.weights.model.mtp != null and f.drafts > 0;
         var facts_ = facts_mod.factsFor(cache.max_window, f.streams, drafting, f.drafts);
         if (drafting) {
-            const layout = cache.Layout.of(e.weights.model.mtp.?.dims, &.{false}, e.o.capacity, e.act);
-            facts_.draft_kv = .{ .bytes = 2 * layout.kv_bytes, .dtype = if (e.act == .bf16) .bf16 else .f16, .scope = .stream_limit };
+            const layout = cache.Layout.ofWith(e.weights.model.mtp.?.dims, &.{false}, e.o.capacity, e.act, false);
+            facts_.draft_kv = .{ .bytes = 2 * (layout.kv_bytes + layout.kv_scale_bytes), .dtype = if (e.act == .bf16) .bf16 else .f16, .scope = .stream_limit };
         }
         return facts_;
     }
@@ -252,13 +252,14 @@ pub const Fx = struct {
         while (f.slotBusy(slot, gop.key_ptr.*)) slot += 1;
         const caches = try e.lease(slot);
         errdefer e.unlease(caches);
-        var head: ?cache.Caches = if (m.taps.n == 0) if (m.mtp) |*h| try head_mod.caches(
+        var head: ?cache.Caches = if (m.taps.n == 0) if (m.mtp) |*h| try head_mod.cachesQ8(
             f.gpa,
             &e.driver,
             h,
             total,
             e.act,
             e.eos,
+            false,
         ) else null else null;
         errdefer if (head) |*h| h.deinit(f.gpa);
         var streams = try hip.DeviceBuffer.alloc(&e.driver, cache.max_window * m.dims.wide() * m.act.size());

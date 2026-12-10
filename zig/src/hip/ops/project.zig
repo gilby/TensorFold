@@ -301,8 +301,19 @@ pub fn affine(o: Ops, x: Tensor, w: Affine, m: usize, f32_out: bool) Error!Tenso
             .fp16 = @intFromBool(fp16),
             .out16 = if (half) out else 0,
         };
-        const c: affine_launch.Call = .{ .r = z.r, .s = o.stream, .arg = arg };
-        if (o.prefill) try z.affine.prefillGo(tile, c) else try tile.launch(&z.affine, c);
+        var iu8_buf: u64 = 0;
+        if (o.prefill and z.affine.iu8_on and !fp16 and !half and w.group == 64 and m >= 128 and (w.bits == 4 or w.bits == 6)) {
+            const ng: usize = @as(usize, w.k) >> 6;
+            const iu8_bytes = std.mem.alignForward(usize, m * @as(usize, w.k), 16) +
+                std.mem.alignForward(usize, m * ng * 4, 16) +
+                m * ng * 4;
+            iu8_buf = try o.arena.take(iu8_bytes);
+        }
+        const c: affine_launch.Call = .{ .r = z.r, .s = o.stream, .arg = arg, .iu8_buf = iu8_buf };
+        if (o.prefill and iu8_buf != 0) {
+            if (!try z.affine.blockGoHoisted(z.r, arg, o.stream, 1, iu8_buf))
+                try z.affine.prefillGo(tile, c);
+        } else if (o.prefill) try z.affine.prefillGo(tile, c) else try tile.launch(&z.affine, c);
     }
     if (half) return .{ .ptr = out, .kind = x.kind };
     if (f32_out) return .{ .ptr = out, .kind = .f32 };

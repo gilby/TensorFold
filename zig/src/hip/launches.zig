@@ -184,6 +184,8 @@ pub const Launcher = struct {
         rope_prefill: Function,
         kv_write: Function,
         kv_write_at: Function,
+        kv_write_q8: Function,
+        kv_write_at_q8: Function,
         argmax: Function,
         argmax_part: Function,
         argmax_join: Function,
@@ -198,6 +200,7 @@ pub const Launcher = struct {
         router_small: [2]Function,
         rms_rows: Function,
         qk_rope: Function,
+        qk_rope_q8: Function,
         add_wide: Function,
         moe_localize: Function,
         moe_foreign_items: Function,
@@ -278,6 +281,8 @@ pub const Launcher = struct {
             .rope_prefill = try ops.function("tf_rope_prefill"),
             .kv_write = try ops.function("tf_kv_write"),
             .kv_write_at = try ops.function("tf_kv_write_at"),
+            .kv_write_q8 = try ops.function("tf_kv_write_q8"),
+            .kv_write_at_q8 = try ops.function("tf_kv_write_at_q8"),
             .argmax = try ops.function("tf_argmax"),
             .argmax_part = try ops.function("tf_argmax_part"),
             .argmax_join = try ops.function("tf_argmax_join"),
@@ -292,6 +297,7 @@ pub const Launcher = struct {
             .router_small = .{ try ops.function("tf_router_small_f16"), try ops.function("tf_router_small_bf16") },
             .rms_rows = try ops.function("tf_rms_rows"),
             .qk_rope = try ops.function("tf_qk_rope"),
+            .qk_rope_q8 = try ops.function("tf_qk_rope_q8"),
             .add_wide = try ops.function("tf_add_wide"),
             .moe_localize = try ops.function("tf_moe_localize"),
             .moe_foreign_items = try ops.function("tf_moe_foreign_items"),
@@ -393,6 +399,7 @@ pub const Launcher = struct {
     pub const tf_conv_prefill = conv.tf_conv_prefill;
     pub const tf_gdn_prompt_prep = conv.tf_gdn_prompt_prep;
     pub const tf_qk_rope = rope.tf_qk_rope;
+    pub const tf_qk_rope_q8 = rope.tf_qk_rope_q8;
     pub const tf_rope_decode = rope.tf_rope_decode;
     pub const tf_rope_prefill = rope.tf_rope_prefill;
     pub const routerTile = moe.routerTile;
@@ -410,6 +417,8 @@ pub const Launcher = struct {
     pub const tf_heads_rows = attention.tf_heads_rows;
     pub const tf_kv_write = attention.tf_kv_write;
     pub const tf_kv_write_at = attention.tf_kv_write_at;
+    pub const tf_kv_write_q8 = attention.tf_kv_write_q8;
+    pub const tf_kv_write_at_q8 = attention.tf_kv_write_at_q8;
     pub const tf_argmax_rows = draw.tf_argmax_rows;
     pub const tf_argmax_parts = draw.tf_argmax_parts;
     pub const tf_topk_rows = draw.tf_topk_rows;
@@ -460,6 +469,8 @@ pub const Launcher = struct {
     pub const fn_idx_scores = flashnext.idxScores;
     pub const fn_idx_select = flashnext.idxSelect;
     pub const fn_sparse_attention = flashnext.sparseAttention;
+    pub const fn_sparse_attention_q8 = flashnext.sparseAttentionQ8;
+    pub const fn_sparse_flash_wmma = flashnext.sparseFlashWmma;
     pub const fn_sparse_attention_scalar = flashnext.sparseAttentionScalar;
     pub const tf_mamba_conv = mamba.tf_mamba_conv;
     pub const tf_mamba_dt = mamba.tf_mamba_dt;

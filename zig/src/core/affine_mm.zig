@@ -19,6 +19,8 @@ pub const Format = struct {
     exact_nonfinite: bool = false,
     /// Scatter and GLU gathers read this batch's active-to-global expert map.
     mapped_experts: bool = false,
+    /// Opt-in Metal 4.1 NAX A8 (int8 x int8 -> int32) on existing Q8_g64 affine weights (ml-explore/mlx #4802).
+    a8_nax: bool = false,
 };
 
 /// The kernel source for `f` (nax.h inlined for this GPU).
@@ -37,9 +39,10 @@ pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
     const m3 = if (f.glm_m3_fast and !device.tensorUnits()) "#define TF_GLM_M3_FAST 1\n" else "";
     const map = if (f.mapped_experts) "#define TF_AM_MAPPED_EXPERTS 1\n" else "";
     const nonfinite = if (f.exact_nonfinite) "#define TF_AM_EXACT_NONFINITE 1\n" else "";
+    const a8 = if (f.a8_nax and device.tensorUnits() and f.bits == 8 and f.group == 64) "#define TF_AM_A8_NAX 1\n" else "";
     const out = if (f.out_f32) "float" else "bfloat";
-    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}{s}";
-    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, map, m3, nonfinite, body });
+    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}{s}{s}";
+    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, map, m3, nonfinite, a8, body });
 }
 
 /// Entry points: row sums, dense matmul, tiled and scattering gathers, ordered expert gate/up into SwiGLU.

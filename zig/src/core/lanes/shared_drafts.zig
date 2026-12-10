@@ -131,6 +131,7 @@ pub fn markTrimmed(who: depth.Who, kept: usize, offered: usize) void {
     const st = &(who.state.* orelse return);
     if (st.depth_rounds == 0) return;
     const end = @min(offered, st.seen.len);
+    if (kept >= end) return;
     for (kept..end) |j| st.seen[j] = st.depth_rounds;
 }
 

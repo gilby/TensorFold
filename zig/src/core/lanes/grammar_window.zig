@@ -23,8 +23,11 @@ pub fn prepare(e: anytype, p: anytype) !Prepared {
     const rows = try a.alloc(u32, 1 + p.tokens.len);
     rows[0] = p.stream.pending.?;
     @memcpy(rows[1..], p.tokens);
-    const grows = p.stream.drafts and p.kind != .forced and e.alone;
-    const room = if (grows) @max(rows.len, e.cfg.family_width) else rows.len;
+    // gufo #1855: grammar-forced multi-token verification works even without a drafter (AR/backoff),
+    // verifying up to 8 deterministic JSON/tool-schema tokens per pass while preserving 0-byte parity.
+    const grows = p.kind != .forced and e.alone and e.cfg.family_width > 1;
+    const grammar_cap = if (p.stream.drafts) e.cfg.family_width else @min(@as(usize, 8), e.cfg.family_width);
+    const room = if (grows) @max(rows.len, grammar_cap) else rows.len;
     const row_parents = try accept.rowParents(a, rows.len, p.parents);
     return .{ .constraint = p.stream.grammar.?, .rows = rows, .parents = row_parents, .room = room, .forced = p.kind == .forced };
 }

@@ -221,8 +221,19 @@ pub const Drafted = struct {
         try refuseBusy(x, s); // admission, before the target's first step runs
         const step = x.target.vtable.prefill_step.?;
         if (!s.drafts) return step(x.target.ptr, s, max_rows);
+        if (s.images.len > 0 and x.target.vtable.prefill_features != null) {
+            try prefill(ptr, s);
+            return true;
+        }
         errdefer x.dropStream(s);
-        const done = try step(x.target.ptr, s, max_rows);
+        // Defer prompt-cache save hook until after the drafter absorbs this step's rows so target and drafter snapshots stay aligned.
+        const saved_hook = s.reuse.hook;
+        s.reuse.hook = null;
+        const done = step(x.target.ptr, s, max_rows) catch |err| {
+            s.reuse.hook = saved_hook;
+            return err;
+        };
+        s.reuse.hook = saved_hook;
         if (!x.lanes.contains(s)) { // the target's lane is open now: the drafter that keeps its stream's rows finds it
             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
             try x.drafter.open(s);
@@ -232,14 +243,19 @@ pub const Drafted = struct {
         const from = lane.stepped orelse passFrom(s); // a resumed pass starts at its kept state, or re-runs it
         const to: u64 = if (done) s.prompt().len else if (s.fed > 0) s.fed else s.fill_at.load(.monotonic);
         lane.stepped = if (done) null else to;
-        if (!drafting(s) or x.restored(s)) return done;
-        if (to > from and !done and x.waits(s, from)) {
-            if (lane.prompt_from == null) lane.prompt_from = from; // absorbed with the last chunk's rows
-        } else if (to > from) {
-            const kept = lane.prompt_from orelse from;
-            lane.prompt_from = null;
-            try x.absorbPrompt(s, kept, to);
+        if (drafting(s) and !x.restored(s)) {
+            if (to > from and !done and x.waits(s, from)) {
+                if (lane.prompt_from == null) lane.prompt_from = from; // absorbed with the last chunk's rows
+            } else if (to > from) {
+                const kept = lane.prompt_from orelse from;
+                lane.prompt_from = null;
+                try x.absorbPrompt(s, kept, to);
+            }
         }
+        if (saved_hook) |k| if (to > from and to <= std.math.maxInt(u32)) {
+            const at_pos: u32 = @intCast(to);
+            if (std.mem.indexOfScalar(u32, s.reuse.marks, at_pos) != null) k.at(k.ptr, s, at_pos);
+        };
         return done;
     }
 

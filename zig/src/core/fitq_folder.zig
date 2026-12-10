@@ -502,12 +502,14 @@ pub fn inspectDrafter(gpa: Allocator, io: Io, path: []const u8, opts: DrafterOpt
         const p = (src.get("prefix") orelse break :blk null).string() orelse break :blk null;
         break :blk try a.dupe(u8, p);
     };
+    const dup_path = try a.dupe(u8, path);
+    const dup_mtype = try a.dupe(u8, mtype);
     return .{
         .arena = arena,
-        .path = try a.dupe(u8, path),
+        .path = dup_path,
         .file_bytes = opened.file_bytes,
         .weights_sha256 = opened.weights_sha256,
-        .target_model_type = try a.dupe(u8, mtype),
+        .target_model_type = dup_mtype,
         .target_config_sha256 = payload.digestOf(cfg_hex),
         .target_weights_sha256 = target_weights,
         .linear = linear,

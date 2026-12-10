@@ -82,6 +82,22 @@ pub fn prefetchNext(t: *const Target, l: forward.Lookup, g: iface.Segment, out: 
     forward.prefetchRows(&.{.{ .ids = out[acc..][0..1], .lookback = hist[at -| look..at] }}, l);
 }
 
+/// 1-step-ahead speculative Engram prefetch: launches L1/L14 NVMe reads immediately when DSpark emits draft tokens.
+pub fn prefetchWarm(t: *const Target, l: forward.Lookup, items: []const iface.Warm) void {
+    if (t.env.c.engram_layers.len == 0 or items.len == 0) return;
+    const look = t.env.c.engram_max_ngram - 1;
+    var pieces: [R]forward.Piece = undefined;
+    var n: usize = 0;
+    for (items) |w| {
+        if (w.slot >= t.slots.len or w.ids.len == 0 or n >= R) continue;
+        const hist = t.slots[w.slot].hist.items;
+        const at: usize = @min(@as(usize, @intCast(w.start)), hist.len);
+        pieces[n] = .{ .ids = w.ids, .lookback = hist[at -| look..at] };
+        n += 1;
+    }
+    if (n > 0) forward.prefetchRows(pieces[0..n], l);
+}
+
 /// The serial reference without lanes: the prompt, then one row a step, each drawn at its own position.
 pub fn serial(t: *Target, slot: u32, ids: []const u32, n: usize, smp: ?lanes.Sampling) ![]u32 {
     const tg = t.target();

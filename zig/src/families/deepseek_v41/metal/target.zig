@@ -52,6 +52,8 @@ pub const Options = struct {
     prompt: prompt.Opts = .{},
     /// bytes of kept prompt states (0: no prompt cache)
     cache_bytes: u64 = 0,
+    /// model/checkpoint identity for `.sioq-kv` ABI binding
+    identity: u64 = 0,
     /// the weights' residency owner, which the target's own buffers join inside its load limit (null: none join)
     resident: ?*mtl.resident.Resident = null,
     pool: ?pool_.Setting = null, // TF_DSV41_POOL_TOKENS: null keeps `limit` positions per slot
@@ -104,6 +106,7 @@ pub const Target = struct {
         const t = try a.create(Target);
         errdefer a.destroy(t);
         t.* = .{ .a = a, .env = env, .opt = opt, .b = undefined, .pr = null, .front = null, .slots = &.{}, .cache = .{ .a = a, .cap = opt.cache_bytes } };
+        t.cache.openDisk(c, opt.identity);
         t.b = try forward.Bufs.init(env.device, c);
         errdefer t.b.deinit();
         if (opt.front) |client| {
@@ -197,8 +200,13 @@ pub const Target = struct {
         return c.dspark_targets.len * c.hidden;
     }
 
-    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit };
+    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .warm = warmFn };
     const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn };
+
+    fn warmFn(ptr: *anyopaque, items: []const iface.Warm) void {
+        const t = self(ptr);
+        if (t.env.lookup) |l| launch_.prefetchWarm(t, l, items);
+    }
 
     pub fn target(t: *Target) iface.Target {
         return .{ .ptr = t, .vtable = if (t.front != null) &tail_vtable else &full_vtable };

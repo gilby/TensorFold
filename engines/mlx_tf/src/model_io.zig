@@ -23,7 +23,8 @@ pub const Methods = struct {
     pub fn prefill(self: *Model, prompt: []const u32, chunk_size: u32) !u32 {
         if (prompt.len == 0) return error.EmptyPrompt;
         if (@as(usize, self.pos) + prompt.len > self.max_context) return error.ContextLengthExceeded;
-        const cap = @min(chunk_size, self.max_rows);
+        const req_chunk = if (self.c.arch == .ergo and (chunk_size == 128 or chunk_size == 64)) self.max_rows else chunk_size;
+        const cap = @min(req_chunk, self.max_rows);
         var offset: usize = 0;
         var next_tok: u32 = 0;
         while (offset < prompt.len) {

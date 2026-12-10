@@ -212,6 +212,7 @@ pub const Engine = struct {
         }
         if (!wts.native(e.w, &e.c)) try e.k.widen(gpa, e.device); // a width, split stack or layout past the 4/64 kernels
         if (e.w.has_tfq3) try e.k.enableTfq3(gpa, e.device);
+        if (e.w.has_sioq_hint) try e.k.enableSioqHint(gpa, e.device);
         try @import("draft_head_q4.zig").maybeMakeFromEnv(gpa, e.device, e.w, &e.c, external_drafter, e.w.bytes + e.arena.bytes + tower, limit);
         try e.prepare();
         if (link) |s| {

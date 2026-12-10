@@ -170,7 +170,16 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, window: u32, speed_up: 
         h.slots.borrowed = .{ .ctx = h, .f = borrowedState }; // an outstanding lookup spares its state's rows
     }
     errdefer if (h.cache) |*store| store.deinit();
-    if (learn) |l| if (l.conversations) {
+    var sioq_learn_opt: ?Learn = learn;
+    if (sioq_learn_opt == null) if (std.c.getenv("TF_SIOQ_KV_DIR")) |dir_z| {
+        const kv_dir = std.mem.span(dir_z);
+        if (kv_dir.len > 0) {
+            var cap_gib: u64 = 8;
+            if (std.c.getenv("TF_SIOQ_KV_MAX_GIB")) |g_z| cap_gib = std.fmt.parseInt(u64, std.mem.span(g_z), 10) catch 8;
+            sioq_learn_opt = .{ .root = kv_dir, .cap = cap_gib * (1 << 30), .floor = 2 << 30, .daily = 1024 << 30, .conversations = false };
+        }
+    };
+    if (sioq_learn_opt) |l| if (l.conversations) {
         if (eng.ep != null) return error.LearnConversationsOnPair;
         if (h.cache) |*store| {
             const id = try glm_disk.identity(gpa, io, dir, eng, &h.slots);

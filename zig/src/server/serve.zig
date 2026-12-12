@@ -172,6 +172,14 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
             if (std.mem.eql(u8, seen, id)) break;
         } else ids.append(a, id) catch return 1;
     };
+    if (env(s, "TF_DSV41_LORA_ALIAS")) |lora_alias| {
+        const id = std.mem.trim(u8, lora_alias, " \t\r\n");
+        if (id.len > 0) {
+            for (ids.items) |seen| {
+                if (std.mem.eql(u8, seen, id)) break;
+            } else ids.append(a, id) catch return 1;
+        }
+    }
     var bad_id: []const u8 = "";
     const backgrounds = namedBackgrounds(a, args.name_priority, ids.items, &bad_id) catch |err| switch (err) {
         error.OutOfMemory => return 1,

@@ -106,4 +106,9 @@ pub const rules = [_]Rule{
     .{ .name = "TF_DSV41_CSA2_SGMM", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 enables pure Metal 3.2 simdgroup_matrix sparse CSA2 attention; default 0)" },
     .{ .name = "TF_EXL3_FAST", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 enables pure Metal 3.2 EXL3 fast MoE kernels, fused epilogues and gate_fast on EXL3 packs; default 1)" },
     .{ .name = "TF_EXL3_FAST_MOE128", .scope = .metal, .kind = .flag, .forms = "0 or 1 (explicitly forces 128-col coalesced MoE on or 16-col W=8 off; unset auto-dispatches by Apple Silicon GPU generation and Ultra die topology)" },
+    .{ .name = "TF_DSV41_LORA_DIR", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding a PEFT LoRA adapter (adapter_config.json + adapter_model.safetensors)" },
+    .{ .name = "TF_DSV41_LORA_SCALE", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite runtime LoRA scale multiplier (default 1.0)" },
+    .{ .name = "TF_DSV41_LORA_ALIAS", .scope = .dsv41, .kind = .path, .forms = "optional served model alias that activates the runtime LoRA while base requests stay exact" },
+    .{ .name = "TF_DSV41_M3_OPT", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 enables M3 Ultra Metal 3.2 FP16-staged 0-ULP FP8 MMA/tile/row kernels; default 1)" },
+    .{ .name = "TF_DSV41_PROMPT_SEG", .scope = .metal, .kind = .u32, .max = 100, .forms = "a whole percentage 0..100 for cold prompt chunk front-segment split (0 runs chunk whole; default 0)" },
 };

@@ -74,7 +74,7 @@ pub const DraftRequest = struct {
     plan: ?*const @import("proposal_head.zig").Plan = null,
     ranks: bool = false, // also keep each chained level's best tokens (alternatives(), for grafts)
     pub fn heldDepth(r: DraftRequest, b: Backend) u32 {
-        return if (b.proposals()) r.stream.proposal_depth orelse r.depth else r.depth;
+        return if (b.proposals() or b.variable_draft_depth) r.stream.proposal_depth orelse r.depth else r.depth;
     }
 };
 
@@ -96,6 +96,8 @@ pub const RoundObserver = struct {
 
 pub const Backend = struct {
     proposal_head: ?*const @import("proposal_head.zig").Service = null,
+    /// A native head can stop on confidence and report the realized chain in proposal_depth.
+    variable_draft_depth: bool = false,
     round_observer: ?RoundObserver = null,
     first_before_draft: bool = false,
     /// A single-slot target lets its asynchronous keep progress between host steps before drafting again.

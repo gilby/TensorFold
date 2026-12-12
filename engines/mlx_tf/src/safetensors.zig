@@ -139,7 +139,8 @@ pub const Checkpoint = struct {
         const valid_magic =
             (hdr.magic == sioq.MAGIC_V6 and (hdr.version_major == sioq.VERSION_MAJOR_V6 or
                 hdr.version_major == sioq.VERSION_MAJOR_V7 or
-                hdr.version_major == sioq.VERSION_MAJOR_V8));
+                hdr.version_major == sioq.VERSION_MAJOR_V8 or
+                hdr.version_major == sioq.VERSION_MAJOR_V9));
         if (!valid_magic or hdr.header_bytes != @sizeOf(sioq.FileHeader)) return error.InvalidCheckpoint;
 
         const stored_crc = hdr.header_crc32;
@@ -161,9 +162,9 @@ pub const Checkpoint = struct {
             @memcpy(std.mem.asBytes(&desc), file[table_off + ti * @sizeOf(sioq.TensorDesc) ..][0..@sizeOf(sioq.TensorDesc)]);
             if (desc.shard_index != 0) return error.InvalidCheckpoint;
             const dt: DType = switch (desc.tier) {
-                @intFromEnum(sioq.Tier.native_bf16) => .bf16,
-                @intFromEnum(sioq.Tier.native_fp16) => .f16,
-                @intFromEnum(sioq.Tier.native_fp32) => .f32,
+                @backingInt(sioq.Tier.native_bf16) => .bf16,
+                @backingInt(sioq.Tier.native_fp16) => .f16,
+                @backingInt(sioq.Tier.native_fp32) => .f32,
                 else => return error.InvalidCheckpoint,
             };
             const d_off: usize = @intCast(desc.data_offset);
@@ -625,7 +626,7 @@ test "safetensors: Checkpoint.openDir loads 16 KiB-aligned SIOQ0001 non_moe.sioq
 
     var d0: sioq.TensorDesc = std.mem.zeroes(sioq.TensorDesc);
     @memcpy(d0.name[0.."norm.weight".len], "norm.weight");
-    d0.tier = @intFromEnum(sioq.Tier.native_fp32);
+    d0.tier = @backingInt(sioq.Tier.native_fp32);
     d0.rows = 4;
     d0.cols = 0;
     d0.data_offset = t0_off;
@@ -634,7 +635,7 @@ test "safetensors: Checkpoint.openDir loads 16 KiB-aligned SIOQ0001 non_moe.sioq
 
     var d1: sioq.TensorDesc = std.mem.zeroes(sioq.TensorDesc);
     @memcpy(d1.name[0.."output.weight".len], "output.weight");
-    d1.tier = @intFromEnum(sioq.Tier.native_bf16);
+    d1.tier = @backingInt(sioq.Tier.native_bf16);
     d1.rows = 2;
     d1.cols = 4;
     d1.data_offset = t1_off;
@@ -655,7 +656,7 @@ test "safetensors: Checkpoint.openDir loads 16 KiB-aligned SIOQ0001 non_moe.sioq
     hdr.payload_offset = payload_off;
     hdr.payload_bytes = 2 * align_b;
     hdr.flags = sioq.HdrFlags.INLINE_NON_EXPERT;
-    hdr.layout_abi = @intFromEnum(sioq.LayoutAbi.apple_nax);
+    hdr.layout_abi = @backingInt(sioq.LayoutAbi.apple_nax);
     hdr.payload_align_bytes = align_b;
     hdr.header_crc32 = sioq.crc32c(std.mem.asBytes(&hdr), 0);
     @memcpy(buf[0..256], std.mem.asBytes(&hdr));

@@ -84,7 +84,7 @@ fn buildSioqShard(
     var meta_desc: sioq.TensorDesc = std.mem.zeroes(sioq.TensorDesc);
     @memcpy(meta_desc.name[0..st.sioq_meta_name.len], st.sioq_meta_name);
     meta_desc.shard_index = shard_index;
-    meta_desc.tier = @intFromEnum(sioq.Tier.aux_blob);
+    meta_desc.tier = @backingInt(sioq.Tier.aux_blob);
     meta_desc.data_offset = payload_off;
     meta_desc.data_bytes = json_bytes.len;
     meta_desc.payload_crc32 = Crc32c.hash(json_bytes);
@@ -100,7 +100,7 @@ fn buildSioqShard(
         const nlen = @min(t.name.len, sioq.MAX_NAME_LEN - 1);
         @memcpy(d.name[0..nlen], t.name[0..nlen]);
         d.shard_index = shard_index;
-        d.tier = @intFromEnum(sioq.Tier.native_bf16);
+        d.tier = @backingInt(sioq.Tier.native_bf16);
         d.act_mode = 1;
         d.rows = 1;
         d.cols = @intCast(t.bytes.len);
@@ -127,7 +127,7 @@ fn buildSioqShard(
     hdr.payload_offset = payload_off;
     hdr.payload_bytes = total_size - payload_off;
     hdr.flags = sioq.HdrFlags.HAS_AUX_OPTIONAL;
-    hdr.layout_abi = @intFromEnum(abi);
+    hdr.layout_abi = @backingInt(abi);
     hdr.payload_align_bytes = align_bytes;
     hdr.header_crc32 = Crc32c.hash(std.mem.asBytes(&hdr));
     @memcpy(img[0..@sizeOf(sioq.FileHeader)], std.mem.asBytes(&hdr));
@@ -307,4 +307,35 @@ test "sioq0001: corrupted header CRC, meta CRC, missing meta, and out-of-bounds 
     const evil_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/evil.sioq", .{tmp.sub_path});
     try std.testing.expectError(error.BadSafetensors, st.File.open(gpa, io, evil_path));
     try std.testing.expectError(error.BadSafetensors, st.Metadata.read(gpa, io, evil_path));
+}
+
+test "sioq0001 v0.9: canonical ABI (16) and VERSION_MAJOR_V9 roundtrip" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const w = [_]u8{ 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 };
+    const img = try buildSioqShard(gpa, .canonical, 4096, 0, 1, &.{
+        .{ .name = "layers.0.attn.o_proj.weight", .dtype = "U8", .shape = &.{ 2, 4 }, .bytes = &w },
+    });
+    defer gpa.free(img);
+
+    // Upgrade header to v0.9.0 with HdrFlags.CANONICAL and recompute CRC32C.
+    var hdr: sioq.FileHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), img[0..@sizeOf(sioq.FileHeader)]);
+    hdr.version_major = sioq.VERSION_MAJOR_V9;
+    hdr.flags |= sioq.HdrFlags.CANONICAL;
+    hdr.header_crc32 = 0;
+    hdr.header_crc32 = Crc32c.hash(std.mem.asBytes(&hdr));
+    @memcpy(img[0..@sizeOf(sioq.FileHeader)], std.mem.asBytes(&hdr));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00000.sioq", .data = img });
+    var path_buf: [128]u8 = undefined;
+    const shard_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/model-00000.sioq", .{tmp.sub_path});
+
+    var f = try st.File.open(gpa, io, shard_path);
+    defer f.close(io);
+    const t = f.get("layers.0.attn.o_proj.weight").?;
+    try std.testing.expectEqualSlices(u8, &w, t.bytes);
 }

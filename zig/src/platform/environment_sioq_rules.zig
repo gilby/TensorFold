@@ -25,6 +25,8 @@ pub const rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_NVFP4_SHARED_MOE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 fuses shared expert into NVFP4 MoE decode/verify launches; default 1)" },
     .{ .name = "TF_FLASHNEXT_PLE_CACHE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables lock-free PLE RAM cache on CUDA; default 1)" },
     .{ .name = "TF_FLASHNEXT_PLE_DIRECT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables O_DIRECT PLE streaming reads on Linux; default 0)" },
+    .{ .name = "TF_FLASHNEXT_SHM_MAX_KB", .scope = .flashnext, .kind = .u32, .min = 1, .max = 1048576, .forms = "KiB cap for single-host mapped-host /dev/shm FP32 all-reduce (default 4096)" },
+    .{ .name = "TF_FLASHNEXT_SHM_TP", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables mapped-host /dev/shm FP32 all-reduce on TP=2 without RoCE; default auto on sm_70)" },
 
     .{ .name = "TF_GLM_DFLASH_HEAD_Q4", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1 uses 4-bit quantized draft lm_head for external GLM DFlash2 drafters; default 0)" },
     .{ .name = "TF_GLM_DRAFT_SCRIPT_VOCAB", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1 enables script-range dynamic Q4 draft vocabulary on GLM Metal; default 0)" },

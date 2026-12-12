@@ -49,7 +49,7 @@ fn validateSioqHeaderBytes(raw: *const [256]u8, file_size: usize) error{BadSafet
     var hdr: sioq.FileHeader = undefined;
     @memcpy(std.mem.asBytes(&hdr), raw);
     if (hdr.magic != sioq_magic) return error.BadSafetensors;
-    if (hdr.version_major < sioq.VERSION_MAJOR_V6 or hdr.version_major > sioq.VERSION_MAJOR_V8) return error.BadSafetensors;
+    if (hdr.version_major < sioq.VERSION_MAJOR_V6 or hdr.version_major > sioq.VERSION_MAJOR_V9) return error.BadSafetensors;
     if (hdr.header_bytes != @sizeOf(sioq.FileHeader)) return error.BadSafetensors;
 
     var copy = hdr;
@@ -61,7 +61,7 @@ fn validateSioqHeaderBytes(raw: *const [256]u8, file_size: usize) error{BadSafet
         @memcpy(std.mem.asBytes(&kvp), hdr.reserved[0..16]);
         if (!kvp.isValid()) return error.BadSafetensors;
     }
-    if (hdr.shard_count == 0 or hdr.shard_count > sioq.MAX_SHARDS or hdr.shard_index >= hdr.shard_count or hdr.layout_abi > 7)
+    if (hdr.shard_count == 0 or hdr.shard_count > sioq.MAX_SHARDS or hdr.shard_index >= hdr.shard_count or !sioq.isValidLayoutAbi(hdr.layout_abi))
         return error.BadSafetensors;
 
     const eff_align = if (hdr.payload_align_bytes != 0) hdr.payload_align_bytes else sioq.abiDefaultAlign(hdr.layout_abi);
@@ -95,7 +95,7 @@ fn findSioqMetaDesc(table: []const u8, file_size: usize, eff_align: u32) error{B
         try validateSioqRange(d.data_offset, d.data_bytes, fsize, eff_align);
         try validateSioqRange(d.scale_offset, d.scale_bytes, fsize, eff_align);
         try validateSioqRange(d.aux_offset, d.aux_bytes, fsize, eff_align);
-        if (d.tier == @intFromEnum(sioq.Tier.aux_blob) and
+        if (d.tier == @backingInt(sioq.Tier.aux_blob) and
             d.auxSubtype() == sioq_meta_aux_kind and
             std.mem.eql(u8, d.nameSlice(), sioq_meta_name))
         {

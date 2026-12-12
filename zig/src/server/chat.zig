@@ -362,6 +362,16 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
         }
     }
     const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;
+    if (@import("sys").environment.Process.get(.{}, "TF_DSV41_LORA_ALIAS")) |lora_alias| {
+        const trimmed = std.mem.trim(u8, lora_alias, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (f.strField("model")) |req_model| {
+                if (std.mem.eql(u8, req_model, trimmed)) {
+                    request.lora_active = true;
+                }
+            }
+        }
+    }
     if (salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), salt);
     request.salted = salt != 0;
     request.cache_salt = salt;

@@ -185,7 +185,8 @@ pub const Rows = struct {
         }
         if (m == 0) return;
         r.stats.issued += m;
-        _ = try r.start(@intCast(li), r.uniq.items[0..m], false);
+        // Prioritize L1 (li == 0, needed after ~0.5ms CB0) ahead of L14 (li == 1, needed 12-20ms later)
+        _ = try r.start(@intCast(li), r.uniq.items[0..m], li == 0);
     }
 
     // The batch / queue / LRU machinery is backend-neutral: the Linux reader's shared core.
@@ -496,7 +497,7 @@ fn orderU64(a: u64, b: u64) std.math.Order {
     return std.math.order(a, b);
 }
 
-/// TF_DSV41_ENGRAM_READERS: the reader threads (default 16; 0: none, reads serial; at most 32).
+/// TF_DSV41_ENGRAM_READERS: the reader threads (default 32 on Apple Silicon NVMe; 0: none, reads serial; at most 32).
 pub fn poolThreads() !u32 {
-    return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_READERS", 16);
+    return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_READERS", 32);
 }

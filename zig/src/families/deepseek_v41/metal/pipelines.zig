@@ -21,9 +21,10 @@ pub const glue_k = @import("glue_k.zig");
 pub const fold = @import("fold.zig");
 pub const exl3 = @import("exl3_lane.zig");
 pub const gate_fast = @import("gate_fast.zig");
+pub const lora = @import("lora.zig");
 
 /// Rows a decode launch carries at most (the row kernels' widest tier).
-pub const max_rows = 16;
+pub const max_rows = 32;
 
 /// The shapes the kernels fix at compile time: a config that differs is refused before anything is built.
 pub fn check(c: *const Config) !void {
@@ -63,7 +64,9 @@ pub const Pipelines = struct {
     gate_plan: mtl.Pipeline,
     /// the DSpark blocks' fused gate matvec, route and experts' plan (null without blocks)
     gate_plan_dspark: ?mtl.Pipeline = null,
+    gate_plan_256_dspark: ?mtl.Pipeline = null,
     gate_plan_256: ?mtl.Pipeline,
+    m3_opt: bool = true,
     topk512: mtl.Pipeline,
     cand: mtl.Pipeline,
     cand_segs: mtl.Pipeline,
@@ -75,6 +78,7 @@ pub const Pipelines = struct {
     x3: ?exl3.Pipes,
     fold: fold.Pipelines,
     gate_fast: gate_fast.Pipelines,
+    lora: lora.Pipelines,
 
     pub const LoadOptions = struct {
         exl3_fast: bool = false,
@@ -115,8 +119,11 @@ pub const Pipelines = struct {
         errdefer if (p.route_dspark) |r| r.deinit();
         p.gate_plan = try routeAt(a, device, c.experts, c.topk, "tf_dsv41_route_gate_plan");
         errdefer p.gate_plan.deinit();
+        p.m3_opt = @import("sys").environment.read(bool, "TF_DSV41_M3_OPT", true) catch true;
         p.gate_plan_dspark = if (c.mtp_layers > 0 and c.dspark_experts > 0) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_gate_plan") else null;
         errdefer if (p.gate_plan_dspark) |gp| gp.deinit();
+        p.gate_plan_256_dspark = if (p.m3_opt and c.mtp_layers > 0 and c.dspark_experts > 0 and c.dspark_experts <= 512) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_gate_plan_256") else null;
+        errdefer if (p.gate_plan_256_dspark) |gp| gp.deinit();
         p.gate_plan_256 = if (c.experts <= 512) try routeAt(a, device, c.experts, c.topk, "tf_dsv41_route_gate_plan_256") else null;
         errdefer if (p.gate_plan_256) |r| r.deinit();
         p.topk512 = try one(device, sources.dsv41.topk512, "tf_topk512");
@@ -137,6 +144,8 @@ pub const Pipelines = struct {
         errdefer p.fold.deinit();
         p.gate_fast = try gate_fast.Pipelines.load(device);
         errdefer p.gate_fast.deinit();
+        p.lora = try lora.Pipelines.load(device);
+        errdefer p.lora.deinit();
         p.x3 = if (c.format == .exl3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128 }) else null;
         return p;
     }
@@ -156,6 +165,7 @@ pub const Pipelines = struct {
         if (p.route_dspark) |r| r.deinit();
         p.gate_plan.deinit();
         if (p.gate_plan_dspark) |gp| gp.deinit();
+        if (p.gate_plan_256_dspark) |gp| gp.deinit();
         if (p.gate_plan_256) |r| r.deinit();
         p.topk512.deinit();
         p.cand.deinit();
@@ -167,6 +177,7 @@ pub const Pipelines = struct {
         p.glue_k.deinit();
         p.fold.deinit();
         p.gate_fast.deinit();
+        p.lora.deinit();
     }
 };
 

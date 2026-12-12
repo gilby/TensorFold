@@ -8,6 +8,7 @@ const pipelines = @import("pipelines.zig");
 const kv = @import("kv.zig");
 const rope = @import("rope.zig");
 const ps = @import("prompt_scratch.zig");
+const lora_ = @import("lora.zig");
 
 const Ref = ctx_.Ref;
 const g = pipelines.glue;
@@ -38,6 +39,9 @@ pub const Px = struct {
     expert_loop: bool = false,
     /// a timing harness's cut: encode stops with `error.Stopped` once this stage is encoded
     stop: Stage = .none,
+    /// optional runtime PEFT LoRA adapter (applied iff lora != null and lora_on)
+    lora: ?*const lora_.Adapter = null,
+    lora_on: bool = false,
 
     /// Position `pos`'s row of a buffer of `bytes` a row.
     pub fn at(x: *const Px, r: Ref, pos: u32, bytes: usize) Ref {
@@ -66,8 +70,12 @@ pub const Px = struct {
 
     /// A layer's dense linear `f` of `rows` rows: its EXL3 group on an EXL3 pack, else its FP8 projection.
     fn lin(x: *const Px, e: mtl.ComputeEncoder, in: Ref, w: *const weights.Layer, comptime f: ctx_.Lin, out: Ref, rows: u32) !void {
-        if (w.x3) |*m| return x.x3Proj(e, ctx_.exl3Of(m, f) orelse return error.MissingProjection, in, out, rows, false);
-        return x.proj(e, in, ctx_.fp8Of(w, f) orelse return error.MissingProjection, out, rows);
+        if (w.x3) |*m| {
+            try x.x3Proj(e, ctx_.exl3Of(m, f) orelse return error.MissingProjection, in, out, rows, false);
+        } else {
+            try x.proj(e, in, ctx_.fp8Of(w, f) orelse return error.MissingProjection, out, rows);
+        }
+        if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, lora_.Slot.fromLin(f), in, out, rows, false, 0xFFFFFFFF, false);
     }
 
     /// An EXL3 pack's linear of `rows` rows, 16 a launch (each row's bits those of the decode launch).
@@ -328,9 +336,12 @@ fn moe(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !vo
     try cut(x, .experts);
     try cl.actqRows(x.p, e, hn2, x.at(s.hq2, o, 2 * H), R, H);
     try x.proj(e, x.at(s.hq2, o, 2 * H), w.shared[0], x.at(s.sg, o, 2 * W), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w1, x.at(s.hq2, o, 2 * H), x.at(s.sg, o, 2 * W), R, false, 0xFFFFFFFF, false);
     try x.proj(e, x.at(s.hq2, o, 2 * H), w.shared[2], x.at(s.su, o, 2 * W), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w3, x.at(s.hq2, o, 2 * H), x.at(s.su, o, 2 * W), R, false, 0xFFFFFFFF, false);
     cl.swiglu(x.p, e, x.at(s.sg, o, 2 * W), x.at(s.su, o, 2 * W), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R * W, c.swiglu_limit);
     try x.proj(e, x.at(s.sactq, o, 2 * W), w.shared[1], x.at(s.sout, o, 2 * H), R);
+    if (x.lora) |la| if (x.lora_on) la.apply(&x.p.lora, e, w.layer, .shared_w2, x.at(s.sactq, o, 2 * W), x.at(s.sout, o, 2 * H), R, false, 0xFFFFFFFF, false);
     cl.join(x.p, e, x.at(s.yr, o, 4 * H), x.at(s.sout, o, 2 * H), x.at(s.mout, o, 2 * H), R * H);
     try cut(x, .shared);
 }

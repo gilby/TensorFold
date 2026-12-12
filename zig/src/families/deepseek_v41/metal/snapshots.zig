@@ -107,9 +107,11 @@ pub const Store = struct {
     engine_kv_abi_hash: u64 = 0,
     tokenizer_template_hash: u64 = 0,
     user_tok: u32 = 0,
+    max_slice: usize = 32,
 
     pub fn openDisk(st: *Store, c: *const Config, identity: u64) void {
         st.user_tok = c.user;
+        st.max_slice = kv.windowSlots(c) - c.window;
         if (st.cap > 0 and st.arc == null) {
             st.arc = sioq_kv.ArcPolicy.init(st.a, st.cap);
         }
@@ -180,42 +182,68 @@ pub const Store = struct {
         return st.cap > 0;
     }
 
-    /// The longest entry that starts `ids`: shorter than them, or as long with the choice's logits.
+    /// Result of a prompt cache lookup: either an exact prefix match or a bit-exact (memcmp==0) bounded LCP slice.
+    pub const Hit = struct {
+        entry: *Entry,
+        len: usize,
+        exact: bool,
+    };
+
+    fn commonPrefix(a: []const u32, b: []const u32) usize {
+        const n = @min(a.len, b.len);
+        var i: usize = 0;
+        while (i < n and a[i] == b[i]) : (i += 1) {}
+        return i;
+    }
+
+    /// The longest bit-exact cached prefix of `ids`: exact entry match, or Tier-1 bounded even-L LCP slice
+    /// within `max_slice` (32 tokens) of an entry's end (0 extra RAM, memcmp == 0).
     /// On RAM miss, checks the decoupled `.sioq-kv` NVMe tier and promotes cold hits into ARC RAM.
-    pub fn best(st: *Store, ids: []const u32) ?*Entry {
-        var out: ?*Entry = null;
+    pub fn best(st: *Store, ids: []const u32) ?Hit {
+        var out: ?Hit = null;
         for (st.entries.items) |e| {
-            if (e.ids.len > ids.len or !std.mem.eql(u32, e.ids, ids[0..e.ids.len])) continue;
-            if (e.ids.len == ids.len and e.logits == null) continue;
-            if (out == null or e.ids.len > out.?.ids.len) out = e;
+            const lcp = commonPrefix(e.ids, ids);
+            if (lcp == e.ids.len) {
+                if (e.ids.len == ids.len and e.logits == null) continue;
+                const cand = Hit{ .entry = e, .len = e.ids.len, .exact = true };
+                if (out == null or cand.len > out.?.len or (cand.len == out.?.len and !out.?.exact)) out = cand;
+            } else if (ids.len > 1 and st.max_slice > 0) {
+                // Tier-1 0-RAM memcmp==0 LCP rewind: even L <= min(lcp, ids.len - 1) within window ring slack (<= 32 tokens)
+                const max_l = @min(lcp, ids.len - 1);
+                const l_even = max_l & ~@as(usize, 1);
+                if (l_even >= 2 and e.ids.len > l_even and (e.ids.len - l_even) <= st.max_slice) {
+                    const cand = Hit{ .entry = e, .len = l_even, .exact = false };
+                    if (out == null or cand.len > out.?.len) out = cand;
+                }
+            }
         }
-        if (out) |e| {
+        if (out) |h| {
             st.tick += 1;
-            e.tick = st.tick;
-            if (st.arc) |*arc| arc.onHit(e.key_tag);
-            return e;
+            h.entry.tick = st.tick;
+            if (st.arc) |*arc| arc.onHit(h.entry.key_tag);
+            return h;
         }
         // Cold NVMe `.sioq-kv` lookup: exact full prompt (with logits), then keepPoints (before <think>, before user turn), then aligned prefix cuts
         const disk = st.disk orelse return null;
         if (ids.len == 0) return null;
-        if (st.tryLoadDisk(disk, ids, true)) |e| return e;
+        if (st.tryLoadDisk(disk, ids, true)) |e| return .{ .entry = e, .len = e.ids.len, .exact = true };
         if (ids.len >= 2) {
-            if (st.tryLoadDisk(disk, ids[0 .. ids.len - 1], false)) |e| return e;
+            if (st.tryLoadDisk(disk, ids[0 .. ids.len - 1], false)) |e| return .{ .entry = e, .len = e.ids.len, .exact = true };
         }
         if (ids.len >= 3) {
-            if (st.tryLoadDisk(disk, ids[0 .. ids.len - 2], false)) |e| return e;
+            if (st.tryLoadDisk(disk, ids[0 .. ids.len - 2], false)) |e| return .{ .entry = e, .len = e.ids.len, .exact = true };
         }
         if (st.user_tok != 0) {
             if (std.mem.indexOfScalar(u32, ids, st.user_tok)) |u| {
                 if (u >= 64 and u < ids.len) {
-                    if (st.tryLoadDisk(disk, ids[0..u], false)) |e| return e;
+                    if (st.tryLoadDisk(disk, ids[0..u], false)) |e| return .{ .entry = e, .len = e.ids.len, .exact = true };
                 }
             }
         }
         // Probe longest aligned prefix cuts descending
         var cut: usize = (ids.len - 1) & ~@as(usize, 255);
         while (cut >= 256) : (cut -|= 256) {
-            if (st.tryLoadDisk(disk, ids[0..cut], false)) |e| return e;
+            if (st.tryLoadDisk(disk, ids[0..cut], false)) |e| return .{ .entry = e, .len = e.ids.len, .exact = true };
             if (cut > 4096) cut &= ~@as(usize, 1023);
         }
         return null;
@@ -343,12 +371,68 @@ pub const Store = struct {
         st.persistAsync(e);
     }
 
-    /// The entry's state into `slot` (cleared first up to `high`, its old rows) and its taps into `ring`.
-    pub fn restore(_: *const Store, c: *const Config, e: *const Entry, slot: *const kv.Slot, high: u64, ring: []u16) void {
-        clear(c, slot, high);
-        var buf: [4 * 64]Run = undefined;
+    /// Restore an exact hit or a Tier-1 bounded even-L LCP slice into `slot` (bit-exact memcmp==0).
+    pub fn restoreHit(st: *const Store, c: *const Config, hit: Hit, slot: *const kv.Slot, high: u64, ring: []u16) void {
+        if (hit.exact) {
+            st.restore(c, hit.entry, slot, high, ring);
+            return;
+        }
+        const e = hit.entry;
+        const slice_len: u64 = @intCast(hit.len);
+        const hi_bound: u64 = @max(high, slice_len);
         var at: usize = 0;
-        for (runs(c, slot, e.ids.len, &buf)) |r| {
+        for (slot.regions, 0..) |*r, l| {
+            const layer: u32 = @intCast(l);
+            const wlen = r.window.length();
+            @memcpy(r.window.contents()[0..wlen], e.bytes[at..][0..wlen]);
+            at += wlen;
+            if (r.pool) |p| {
+                const saved_rows = poolRowsOf(c, slot, layer, e.ids.len);
+                const ratio = c.compressRatio(layer);
+                // At even slice_len, rows [0 .. slice_len / ratio) are complete and append-only; zero row slice_len/ratio..hi!
+                const keep_rows: usize = @min(saved_rows, @as(usize, @intCast(slice_len / ratio)));
+                const hi_rows = poolRowsOf(c, slot, layer, hi_bound);
+                const p_saved = saved_rows * c.head_dim * 2;
+                const p_keep = keep_rows * c.head_dim * 2;
+                const p_hi = hi_rows * c.head_dim * 2;
+                const p_dst = p.contents()[r.pool_off..];
+                if (p_keep > 0) @memcpy(p_dst[0..p_keep], e.bytes[at..][0..p_keep]);
+                if (p_hi > p_keep) @memset(p_dst[p_keep..p_hi], 0);
+                at += p_saved;
+
+                const k_saved = saved_rows * kv.index_key_bytes;
+                const k_keep = keep_rows * kv.index_key_bytes;
+                const k_hi = hi_rows * kv.index_key_bytes;
+                const k_dst = r.keys.?.contents()[r.keys_off..];
+                if (k_keep > 0) @memcpy(k_dst[0..k_keep], e.bytes[at..][0..k_keep]);
+                if (k_hi > k_keep) @memset(k_dst[k_keep..k_hi], 0);
+                at += k_saved;
+            }
+            if (r.carry) |k| {
+                at += k.length();
+                kv.resetCarry(r, c);
+            }
+        }
+        @memcpy(ring, e.taps);
+    }
+
+    /// The entry's state into `slot` (zeroing only excess tail beyond `e.ids.len` up to `high`) and its taps into `ring`.
+    pub fn restore(_: *const Store, c: *const Config, e: *const Entry, slot: *const kv.Slot, high: u64, ring: []u16) void {
+        var buf_lo: [4 * 64]Run = undefined;
+        const r_lo = runs(c, slot, e.ids.len, &buf_lo);
+        if (high > e.ids.len) {
+            var buf_hi: [4 * 64]Run = undefined;
+            const r_hi = runs(c, slot, high, &buf_hi);
+            if (r_hi.len == r_lo.len) {
+                for (r_hi, r_lo) |hi_r, lo_r| {
+                    if (hi_r.len > lo_r.len) @memset(hi_r.bytes()[lo_r.len..], 0);
+                }
+            } else {
+                clear(c, slot, high);
+            }
+        }
+        var at: usize = 0;
+        for (r_lo) |r| {
             @memcpy(r.bytes(), e.bytes[at..][0..r.len]);
             at += r.len;
         }

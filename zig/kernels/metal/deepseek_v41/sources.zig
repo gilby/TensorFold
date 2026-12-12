@@ -64,3 +64,5 @@ pub const keyed = @embedFile("keyed.metal");
 pub const vision = @embedFile("vision.metal");
 /// DeepSeek V4.1 Living Weights shared-expert SwiGLU pocket kernels (#1569).
 pub const pocket = @embedFile("pocket.metal");
+/// DeepSeek-V4.1 runtime PEFT LoRA overlay kernels (fp32 accumulation into bf16/f32).
+pub const lora = @embedFile("lora.metal");

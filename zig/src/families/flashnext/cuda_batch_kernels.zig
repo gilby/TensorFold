@@ -108,8 +108,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             affine4_pack_mod: cuda.Module,
             affine_n: cuda.qlinear.AffineNKernels,
             nvfp4: cuda.experts.Nvfp4Experts,
-            /// SiOQ v0.9 OCP FP6 E2M3 (6.25 bpw) routed experts.
-            e2m3: cuda.experts.E2M3Experts,
+            /// SiOQ v0.9 OCP FP6 E2M3 (6.25 bpw) routed experts (sm_80+ only; null on sm_70).
+            e2m3: ?cuda.experts.E2M3Experts = null,
             /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
             fp8: cuda.experts.Fp8Experts,
             /// Fused BF16 routed experts for the qwen4_moe MTP head.
@@ -195,8 +195,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer k.affine_n.deinit();
                 k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
                 errdefer k.nvfp4.unload();
-                k.e2m3 = try cuda.experts.E2M3Experts.load(d, @intCast(sms));
-                errdefer k.e2m3.unload();
+                k.e2m3 = if (cuda.kernels.experts_e2m3.len > 0) try cuda.experts.E2M3Experts.load(d, @intCast(sms)) else null;
+                errdefer if (k.e2m3) |*e| e.unload();
                 k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
                 errdefer k.fp8.unload();
                 k.bf16 = if (flashnext_geom.isQwen4Moe(S)) try cuda.experts.Bf16Experts.load(d, @intCast(sms)) else null;
@@ -303,7 +303,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (k.expert_tile) |*tile| tile.unload();
                 if (k.bf16) |*b| b.unload();
                 k.fp8.unload();
-                k.e2m3.unload();
+                if (k.e2m3) |*e| e.unload();
                 k.nvfp4.unload();
                 k.affine_n.deinit();
                 k.affine4_pack_mod.unload();

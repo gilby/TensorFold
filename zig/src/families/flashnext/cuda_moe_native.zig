@@ -150,6 +150,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     }
                 },
                 .e2m3 => {
+                    const e2m3_k = if (self.k.e2m3) |*ek| ek else return error.UnsupportedQuantization;
                     const prompt = nvfp4_tile.size(self.k, n) != 16;
                     const tile: usize = if (prompt) cuda.experts.promptTile(.e2m3) else 16;
                     try self.k.router.route(self.stream, picks, pairs, e, tile, plan);
@@ -159,13 +160,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         break :blk s.mixed_rot;
                     } else s.mixed;
                     if (prompt) {
-                        try self.k.e2m3.runPrompt(self.stream, .up, .{ .x = up_x, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                        try e2m3_k.runPrompt(self.stream, .up, .{ .x = up_x, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
                         if (owned.rot_dn_seed != 0) try launchFwht128(self, s.moe_act, s.moe_act, pairs, owned.width, owned.rot_dn_seed);
-                        try self.k.e2m3.runPrompt(self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+                        try e2m3_k.runPrompt(self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
                     } else {
-                        try self.k.e2m3.run(self.stream, .up, .{ .x = up_x, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                        try e2m3_k.run(self.stream, .up, .{ .x = up_x, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
                         if (owned.rot_dn_seed != 0) try launchFwht128(self, s.moe_act, s.moe_act, pairs, owned.width, owned.rot_dn_seed);
-                        try self.k.e2m3.run(self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+                        try e2m3_k.run(self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
                     }
                 },
                 .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots, native.world),

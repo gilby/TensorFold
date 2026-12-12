@@ -69,6 +69,59 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const round_prof = @import("cuda_round_prof.zig").NS(S);
         const pages = @import("cuda_pages.zig").NS(S);
         const carveout = @import("cuda_carve.zig").NS(S);
+        const rank2_edit = @import("rank2_edit.zig");
+
+        /// Device-resident rank-2 post-branch orthogonal projection overlay (`TF_FLASHNEXT_LORA_FILE`).
+        pub const Rank2Device = struct {
+            b_buf: cuda.DeviceBuffer,
+            rows_buf: cuda.DeviceBuffer,
+            layers: []rank2_edit.LayerSlot,
+            max_rows: usize,
+            rows_host: [4096]u8 = @splat(0),
+
+            pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream) !?Rank2Device {
+                var host = (try rank2_edit.loadFromEnv(gpa, io, layers_n, dims)) orelse return null;
+                defer host.deinit();
+                const b_bytes = std.mem.sliceAsBytes(host.packed_b);
+                var b_buf = try cuda.DeviceBuffer.alloc(driver, b_bytes.len);
+                errdefer b_buf.free();
+                try b_buf.upload(0, b_bytes);
+                const max_rows: usize = 4096;
+                var rows_buf = try cuda.DeviceBuffer.alloc(driver, max_rows);
+                errdefer rows_buf.free();
+                try driver.check(driver.api.cuMemsetD8Async(rows_buf.ptr, 0, max_rows, stream.handle), "cuMemsetD8Async");
+                const layers = try gpa.dupe(rank2_edit.LayerSlot, host.layers);
+                std.log.info(
+                    "flashnext cuda: runtime rank-2 overlay loaded ({d} layers, {d} KiB GPU, scale_mult {d:.3})",
+                    .{ host.active_layers, (b_bytes.len + 1023) / 1024, host.scale_mult },
+                );
+                return .{ .b_buf = b_buf, .rows_buf = rows_buf, .layers = layers, .max_rows = max_rows };
+            }
+
+            pub fn deinit(self: *Rank2Device, gpa: std.mem.Allocator) void {
+                self.b_buf.free();
+                self.rows_buf.free();
+                gpa.free(self.layers);
+            }
+
+            pub fn view(self: *const Rank2Device) batch.Rank2View {
+                return .{ .b_ptr = self.b_buf.ptr, .row_active = self.rows_buf.ptr, .layers = self.layers };
+            }
+
+            pub fn setUniform(self: *Rank2Device, stream: cuda.Stream, active: bool, rows: usize) !void {
+                const n = @min(rows, self.max_rows);
+                if (n == 0) return;
+                const val: u8 = if (active) 1 else 0;
+                try stream.d.check(stream.d.api.cuMemsetD8Async(self.rows_buf.ptr, val, n, stream.handle), "cuMemsetD8Async");
+            }
+
+            pub fn setRows(self: *Rank2Device, stream: cuda.Stream, flags: []const u8) !void {
+                const n = @min(flags.len, self.max_rows);
+                if (n == 0) return;
+                @memcpy(self.rows_host[0..n], flags[0..n]);
+                try self.rows_buf.uploadAsync(0, self.rows_host[0..n], stream.handle);
+            }
+        };
         /// One loaded checkpoint: the embedding table, every layer, the mixer and head, and the batched pass's scratch.
         pub const Engine = struct {
             gpa: std.mem.Allocator,
@@ -114,6 +167,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             prof: ?round_prof.Prof = null,
             /// --loop-adapter overlay, with extra sequence slots; null keeps the stock model.
             loop: ?*loop_state.Loop = null,
+            /// Optional runtime rank-2 post-branch orthogonal projection overlay (`TF_FLASHNEXT_LORA_FILE`).
+            rank2: ?Rank2Device = null,
             pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
                 return initRank(gpa, io, driver, stream, model_dir, 1, 0, true);
             }
@@ -226,9 +281,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.busy_chunk = busy;
                 e.prof = null;
                 if (batch.Kernels.roundProfile()) e.prof = try round_prof.Prof.init(driver, stream.*);
+                e.rank2 = try Rank2Device.init(gpa, io, driver, stream);
                 return e;
             }
             pub fn deinit(e: *Engine) void {
+                if (e.rank2) |*r2| r2.deinit(e.gpa);
                 if (e.prof) |*p| p.deinit();
                 e.round_graph.clear();
                 e.graphs.clear(e.gpa);
@@ -275,7 +332,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// The resident weights a pass reads, with the taught layers' pockets.
             pub fn model(e: *Engine) batch.Model {
                 const m = e.pockets.mask();
-                return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null, .loop = e.loop };
+                return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null, .loop = e.loop, .rank2 = if (e.rank2) |*r2| r2.view() else null };
             }
 
             /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
@@ -398,6 +455,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if ((hooks.keep != null or hooks.logits == .all) and ids.len > e.chunk) return error.UnexpectedTensor;
                 const s = try e.reserve(@min(ids.len, e.chunk));
                 const scores = try e.reserveScores(seq.cap, s.cap);
+                if (e.rank2) |*r2| try r2.setUniform(e.stream.*, seq.lora_active, @min(ids.len, e.chunk));
                 var p: batch.Pass(Tri) = .{
                     .gpa = e.gpa,
                     .io = e.io,
@@ -457,6 +515,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const reads = pocket.reads(untaught, scales);
                 defer e.taught_rows = 0;
                 if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
+                if (e.rank2) |*r2| {
+                    var lora_flags: [64]u8 = @splat(0);
+                    const n_f = @min(seqs.len, lora_flags.len);
+                    for (seqs[0..n_f], 0..) |q, idx| lora_flags[idx] = if (q.lora_active) 1 else 0;
+                    try r2.setRows(e.stream.*, lora_flags[0..n_f]);
+                }
                 var p: batch.Pass(Tri) = .{
                     .gpa = e.gpa,
                     .io = e.io,
@@ -514,6 +578,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             cap: usize,
             /// The model as shipped: no learned neuron acts on its rows (a lesson writer's and its judge's reads).
             untaught: bool = false,
+            /// Whether this stream activates the runtime rank-2 uncensored overlay (`TF_FLASHNEXT_LORA_ALIAS`).
+            lora_active: bool = false,
 
             /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
             pub fn view(s: *Seq, scores: u64) batch.SeqState {

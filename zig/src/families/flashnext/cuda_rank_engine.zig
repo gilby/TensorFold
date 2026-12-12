@@ -196,11 +196,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn create(s: *Session, cap: usize) !prompt.Seq {
+                return s.createWithLora(cap, false);
+            }
+
+            pub fn createWithLora(s: *Session, cap: usize, lora_active: bool) !prompt.Seq {
                 var q = try s.engine.newSeq(cap);
                 errdefer q.deinit(s.gpa);
+                q.lora_active = lora_active;
                 const id = s.next_object;
                 s.next_object = std.math.add(u64, id, 1) catch return error.BadRankFrame;
-                const h = try s.command(.{ .kind = .create, .object = id, .arg = cap }, &.{});
+                const h = try s.command(.{ .kind = .create, .object = id, .arg = cap, .flags = if (lora_active) 1 else 0 }, &.{});
                 try s.ack(h);
                 q.rank_id = id;
                 return q;
@@ -360,6 +365,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         q.* = try s.engine.newSeq(@intCast(h.arg));
                         errdefer q.deinit(s.gpa);
                         q.rank_id = h.object;
+                        q.lora_active = (h.flags & 1) != 0;
                         try s.seqs.put(s.gpa, h.object, q);
                     },
                     .media => {
@@ -471,7 +477,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// Refuse malformed operations before looking up an owner or touching the GPU.
         pub fn shape(h: wire.Header) !void {
             switch (h.kind) {
-                .create => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.bytes != 0 or h.flags != 0) return error.BadRankFrame,
+                .create => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.bytes != 0 or h.flags > 1) return error.BadRankFrame,
                 .media => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.flags != 0 or h.bytes == 0 or h.bytes % 12 != 0 or h.bytes / 12 > 64) return error.BadRankFrame,
                 .forward => if (h.object == 0 or h.arg != 0 or h.bytes == 0 or h.bytes % 4 != 0 or (h.flags != @backingInt(prompt.batch.Logits.last) and h.flags != @backingInt(prompt.batch.Logits.none))) return error.BadRankFrame,
                 .verify => if (h.object == 0 or h.arg != 0 or h.flags != 0 or h.bytes == 0 or h.bytes % 4 != 0 or h.bytes / 4 > mtp.max_rows) return error.BadRankFrame,

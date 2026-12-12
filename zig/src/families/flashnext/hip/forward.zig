@@ -599,6 +599,25 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
             if (layer.mixer == .linear) ns_linear += tn -| tp else ns_sparse += tn -| tp;
             tp = tn;
         }
+        if (o.stream != hip.counting) {
+            if (m.rank2) |r2| {
+                if (i < r2.layers.len and r2.layers[i].hasAttn()) {
+                    const b0 = r2.b_ptr + r2.layers[i].attn_off;
+                    const b1 = b0 + d.hidden * 4;
+                    try o.l.fn_rank2_project(
+                        @ptrFromInt(branch.ptr),
+                        @ptrFromInt(b0),
+                        @ptrFromInt(b1),
+                        @ptrFromInt(r2.row_active),
+                        r2.layers[i].attn_scale,
+                        @backingInt(branch.kind),
+                        @intCast(rows),
+                        @intCast(d.hidden),
+                        o.stream,
+                    );
+                }
+            }
+        }
         try hcBranch(o, m, h, branch, inject, x, layer.mhc.scale, rows);
         const mixed2 = try hcPre(o, m, layer.mhc, x, rows, inject);
         if (prof) {
@@ -611,6 +630,25 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
             const tn = profSyncNs(host, o.stream);
             ns_moe += tn -| tp;
             tp = tn;
+        }
+        if (o.stream != hip.counting) {
+            if (m.rank2) |r2| {
+                if (i < r2.layers.len and r2.layers[i].hasMoe()) {
+                    const b0 = r2.b_ptr + r2.layers[i].moe_off;
+                    const b1 = b0 + d.hidden * 4;
+                    try o.l.fn_rank2_project(
+                        @ptrFromInt(y.ptr),
+                        @ptrFromInt(b0),
+                        @ptrFromInt(b1),
+                        @ptrFromInt(r2.row_active),
+                        r2.layers[i].moe_scale,
+                        @backingInt(y.kind),
+                        @intCast(rows),
+                        @intCast(d.hidden),
+                        o.stream,
+                    );
+                }
+            }
         }
         const next = if (i + 1 < m.layers.len) m.layers[i + 1].ahc.scale else m.mix.scale;
         try hcBranch(o, m, h, y, inject, x, next, rows);

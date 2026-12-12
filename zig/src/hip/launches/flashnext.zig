@@ -28,6 +28,7 @@ pub const Fns = struct {
     rms_wide_apply: Function,
     hc_mix: Function,
     hc_mix_bf16x4: Function,
+    rank2_project: Function,
     ple_gate: Function,
     ple_conv: Function,
     ngram_ids: Function,
@@ -51,6 +52,7 @@ pub const Fns = struct {
             .rms_wide_apply = try m.function("tf_fn_rms_wide_apply"),
             .hc_mix = try m.function("tf_fn_hc_mix"),
             .hc_mix_bf16x4 = try m.function("tf_fn_hc_mix_bf16x4"),
+            .rank2_project = try m.function("tf_fn_rank2_project"),
             .ple_gate = try m.function("tf_fn_ple_gate"),
             .ple_conv = try m.function("tf_fn_ple_conv"),
             .ngram_ids = try m.function("tf_fn_ngram_ids"),
@@ -231,6 +233,25 @@ pub fn hcMix(
     var a: Args = .{};
     inline for (.{ ad(g), ad(x), ad(mixed), kind, rows, streams, dims }) |v| try a.add(v);
     try l.flat(l.fnx.hc_mix, @as(i64, rows) * dims, s, &a);
+}
+
+/// Exact rank-2 post-branch projection in-place on `y` [rows, dims] for rows with `row_active[r] != 0`.
+pub fn rank2Project(
+    l: *const Launcher,
+    y: P,
+    b0: CF,
+    b1: CF,
+    row_active: C,
+    scale: f32,
+    kind: c_int,
+    rows: c_int,
+    dims: c_int,
+    s: S,
+) Error!void {
+    if (rows == 0) return;
+    var a: Args = .{};
+    inline for (.{ ad(y), ad(b0), ad(b1), ad(row_active), scale, kind, rows, dims }) |v| try a.add(v);
+    try l.go(l.fnx.rank2_project, dim(rows, 1, 1), dim(threads, 1, 1), 0, s, &a);
 }
 
 /// The n-gram gate of every stream; `normed` is the conv's input rows.

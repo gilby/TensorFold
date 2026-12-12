@@ -250,8 +250,9 @@ pub const Fx = struct {
         const m = &e.weights.model;
         var slot: u32 = 0;
         while (f.slotBusy(slot, gop.key_ptr.*)) slot += 1;
-        const caches = try e.lease(slot);
+        var caches = try e.lease(slot);
         errdefer e.unlease(caches);
+        caches.lora_active = s.lora_active;
         var head: ?cache.Caches = if (m.taps.n == 0) if (m.mtp) |*h| try head_mod.cachesQ8(
             f.gpa,
             &e.driver,

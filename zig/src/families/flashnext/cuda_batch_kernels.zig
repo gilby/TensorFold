@@ -141,6 +141,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             sum: cuda.Function,
             moe_sum: cuda.Function,
             fwht128: cuda.Function,
+            rank2_project: cuda.Function,
             copy_cols: cuda.Function,
             ep_picks: cuda.Function,
             shift: cuda.Function,
@@ -205,6 +206,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k.sum = try k.batch.function("fn_sum_slices");
                 k.moe_sum = try k.batch.function("fn_moe_sum");
                 k.fwht128 = try k.batch.function("tf_sioq_fwht128_bf16");
+                k.rank2_project = try k.batch.function("fn_rank2_project_f32");
                 k.copy_cols = try k.batch.function("fn_copy_cols");
                 k.ep_picks = try k.batch.function("fn_ep_picks");
                 k.shift = try k.batch.function("fn_shift_window");

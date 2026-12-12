@@ -93,6 +93,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub const scoreStride = parts.scoreStride;
         pub const scoreBytes = parts.scoreBytes;
         pub const Lane = parts.Lane;
+        pub const Rank2View = parts.Rank2View;
         pub const Model = parts.Model;
         const Gather = parts.Gather;
 
@@ -634,6 +635,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         } else {
                             try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
                         }
+                        if (self.m.rank2) |r2| {
+                            if (layer < r2.layers.len and r2.layers[layer].hasAttn()) {
+                                const part_slices = @max(self.out_slices, 1);
+                                try self.applyRank2(r2, s.part, r2.layers[layer].attn_off, r2.layers[layer].attn_scale, part_slices * n, 1, n);
+                            }
+                        }
                         if (prof) |p| p.mark(.attn);
                         if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
                         const rs = n * dims;
@@ -669,6 +676,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         if (prof) |p| p.mark(.readout);
                         try self.moeBlockKeep(lw, keep);
                         try self.moeAdds(layer, keep);
+                        if (self.m.rank2) |r2| {
+                            if (layer < r2.layers.len and r2.layers[layer].hasMoe()) {
+                                if (self.pending_f32) {
+                                    try self.applyRank2(r2, s.moe_f32, r2.layers[layer].moe_off, r2.layers[layer].moe_scale, mlp_n, 1, mlp_n);
+                                } else {
+                                    try self.applyRank2(r2, s.y, r2.layers[layer].moe_off, r2.layers[layer].moe_scale, mlp_n * s.slots, s.slots, mlp_n);
+                                }
+                            }
+                        }
                         if (prof) |p| p.mark(.moe);
                         self.pending = layer;
                     }
@@ -688,6 +704,24 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 /// After a layer's experts, when something keeps its output: slots' fp32 sum, adds, branch.
                 pub fn moeAdds(self: *Self, layer: usize, keep: LayerKeep) !void {
                     return @import("cuda_batch_moe.zig").NS(S).moeAdds(self, layer, keep);
+                }
+
+                /// Exact rank-2 post-branch projection: `y[r, :] -= scale * (B (B^T y[r, :]))` on active rows.
+                fn applyRank2(self: *Self, r2: Rank2View, y_ptr: u64, b_off: usize, scale: f32, total_rows: usize, row_div: usize, row_mod: usize) !void {
+                    if (total_rows == 0) return;
+                    const b0 = r2.b_ptr + b_off;
+                    const b1 = b0 + dims * 4;
+                    var a: cuda.Args = .{};
+                    a.add(y_ptr);
+                    a.add(b0);
+                    a.add(b1);
+                    a.add(r2.row_active);
+                    a.add(scale);
+                    a.add(cint(total_rows));
+                    a.add(cint(dims));
+                    a.add(cint(row_div));
+                    a.add(cint(row_mod));
+                    try cuda.launch.launch(self.k.rank2_project, .{ .pdl = self.k.pdl, .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 256 } }, self.stream, &a);
                 }
 
                 pub fn head(self: *Self, logits_host: ?[]u8) !void {

@@ -736,3 +736,65 @@ extern "C" __global__ void tf_sioq_fwht128_bf16(
   out_raw.y = *reinterpret_cast<const uint32_t*>(&o1);
   *reinterpret_cast<uint2*>(x_out + static_cast<size_t>(row) * stride_out + k0) = out_raw;
 }
+
+// Exact rank-2 post-branch orthogonal projection: y[r, j] -= scale * (d0 * b0[j] + d1 * b1[j])
+// Active iff row_active[(r / row_div) % row_mod] != 0; inactive rows exit immediately (0-byte base parity, CUDA-Graph safe).
+extern "C" __global__ void fn_rank2_project_f32(
+    float* __restrict__ y,
+    const float* __restrict__ b0,
+    const float* __restrict__ b1,
+    const unsigned char* __restrict__ row_active,
+    float scale,
+    int total_rows,
+    int dims,
+    int row_div,
+    int row_mod) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= total_rows) return;
+  const int seq_row = (r / row_div) % row_mod;
+  if (row_active[seq_row] == 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  float* row = y + static_cast<size_t>(r) * dims;
+
+  float s0 = 0.0f;
+  float s1 = 0.0f;
+  for (int j = tid; j < dims; j += 256) {
+    const float v = row[j];
+    s0 += v * b0[j];
+    s1 += v * b1[j];
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    s0 += __shfl_down_sync(0xffffffffu, s0, off);
+    s1 += __shfl_down_sync(0xffffffffu, s1, off);
+  }
+  __shared__ float sm0[8];
+  __shared__ float sm1[8];
+  if (lane == 0) {
+    sm0[warp] = s0;
+    sm1[warp] = s1;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float v0 = (lane < 8) ? sm0[lane] : 0.0f;
+    float v1 = (lane < 8) ? sm1[lane] : 0.0f;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v0 += __shfl_down_sync(0xffffffffu, v0, off);
+      v1 += __shfl_down_sync(0xffffffffu, v1, off);
+    }
+    if (lane == 0) {
+      sm0[0] = v0 * scale;
+      sm1[0] = v1 * scale;
+    }
+  }
+  __syncthreads();
+  const float c0 = sm0[0];
+  const float c1 = sm1[0];
+  for (int j = tid; j < dims; j += 256) {
+    row[j] -= c0 * b0[j] + c1 * b1[j];
+  }
+}

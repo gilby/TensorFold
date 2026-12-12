@@ -545,6 +545,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// One stream's rows in a shared pass, and its window's rollback, taps and scores.
         pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0, taps: u64 = 0 };
 
+        /// Runtime rank-2 post-branch projection overlay (OpenUncensored edit.safetensors).
+        pub const Rank2View = struct {
+            b_ptr: u64,
+            row_active: u64,
+            layers: []const @import("rank2_edit.zig").LayerSlot,
+        };
+
         /// The engine's resident weights the pass reads.
         pub const Model = struct {
             collective: ?*@import("cuda_collective.zig").NS(S).Collective = null,
@@ -560,6 +567,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pocket: ?MoeAdd = null,
             /// --loop-adapter's overlay, folded for its passes (null: the stock layer order).
             loop: ?*@import("cuda_loop_state.zig").Loop = null,
+            /// Optional per-request runtime rank-2 post-branch orthogonal projection overlay.
+            rank2: ?Rank2View = null,
         };
 
         /// The rows' n-gram embeddings, gathered on a host thread while the GPU embeds and runs layer 0.

@@ -13,6 +13,66 @@ const head_mod = @import("head.zig");
 const mixers = @import("mixers.zig");
 const index = @import("../index.zig");
 const gdn = @import("gdn_replay.zig");
+const rank2_edit = @import("../rank2_edit.zig");
+
+/// Device-resident rank-2 post-branch orthogonal projection overlay (`TF_FLASHNEXT_LORA_FILE`).
+pub const Rank2Device = struct {
+    b_buf: hip.DeviceBuffer,
+    rows_buf: hip.DeviceBuffer,
+    rows_host: hip.HostBuffer,
+    layers: []rank2_edit.LayerSlot,
+    max_rows: usize,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *const hip.Runtime, n_layers: usize, dims: usize) !?Rank2Device {
+        var host = (try rank2_edit.loadFromEnv(gpa, io, n_layers, dims)) orelse return null;
+        defer host.deinit();
+        const b_bytes = std.mem.sliceAsBytes(host.packed_b);
+        var b_buf = try hip.DeviceBuffer.fromHost(driver, b_bytes);
+        errdefer b_buf.free();
+        const max_rows: usize = 4096;
+        var rows_buf = try hip.DeviceBuffer.alloc(driver, max_rows);
+        errdefer rows_buf.free();
+        try rows_buf.fill8(0);
+        var rows_host = try hip.HostBuffer.alloc(driver, max_rows);
+        errdefer rows_host.free();
+        @memset(rows_host.bytes, 0);
+        const layers = try gpa.dupe(rank2_edit.LayerSlot, host.layers);
+        std.log.info(
+            "flashnext hip: runtime rank-2 overlay loaded ({d} layers, {d} KiB GPU, scale_mult {d:.3})",
+            .{ host.active_layers, (b_bytes.len + 1023) / 1024, host.scale_mult },
+        );
+        return .{ .b_buf = b_buf, .rows_buf = rows_buf, .rows_host = rows_host, .layers = layers, .max_rows = max_rows };
+    }
+
+    pub fn deinit(self: *Rank2Device, gpa: std.mem.Allocator) void {
+        self.b_buf.free();
+        self.rows_buf.free();
+        self.rows_host.free();
+        gpa.free(self.layers);
+    }
+
+    pub fn view(self: *const Rank2Device) model.Rank2View {
+        return .{ .b_ptr = self.b_buf.base(), .row_active = self.rows_buf.base(), .layers = self.layers };
+    }
+
+    pub fn setUniform(self: *Rank2Device, driver: *const hip.Runtime, stream: hip.abi.Stream, active: bool, rows: usize) !void {
+        const n = @min(rows, self.max_rows);
+        if (n == 0) return;
+        @memset(self.rows_host.bytes[0..n], if (active) 1 else 0);
+        try hip.runtime.check(driver.api.hipMemcpyHtoDAsync(@ptrFromInt(self.rows_buf.base()), self.rows_host.bytes.ptr, n, stream));
+    }
+
+    pub fn setSegs(self: *Rank2Device, driver: *const hip.Runtime, stream: hip.abi.Stream, segs: []const forward.Seg) !void {
+        var at: usize = 0;
+        for (segs) |g| {
+            const take_n = @min(g.tokens.len, self.max_rows -| at);
+            if (take_n > 0) @memset(self.rows_host.bytes[at..][0..take_n], if (g.c.lora_active) 1 else 0);
+            at += take_n;
+        }
+        if (at == 0) return;
+        try hip.runtime.check(driver.api.hipMemcpyHtoDAsync(@ptrFromInt(self.rows_buf.base()), self.rows_host.bytes.ptr, at, stream));
+    }
+};
 
 pub const Options = struct {
     device: c_int = 0,
@@ -93,6 +153,8 @@ pub const Engine = struct {
     narrowed: ?usize = null,
     /// The cache slots' DeltaNet plans (null: a window keeps its state a row, from the snapshots).
     gdn: ?*gdn.Slots = null,
+    /// Optional runtime rank-2 post-branch orthogonal projection overlay (`TF_FLASHNEXT_LORA_FILE`).
+    rank2: ?Rank2Device = null,
 
     /// `load`, this rank's failure heard by the other ranks at the step they wait at.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, o: Options) !*Engine {
@@ -199,6 +261,7 @@ pub const Engine = struct {
         e.pool = .{};
         // a window runs from the plan where its shapes are the plan kernels': else a snapshot a row stays
         e.gdn = null;
+        e.rank2 = null;
         if (gdn.supported(e.weights.model.dims, e.cfg.layers)) {
             const slots = try gpa.create(gdn.Slots);
             errdefer gpa.destroy(slots);
@@ -210,6 +273,12 @@ pub const Engine = struct {
             p.deinit();
             gpa.destroy(p);
             e.weights.model.gdn = null;
+        };
+        e.rank2 = try Rank2Device.init(gpa, io, &e.driver, e.cfg.layers, e.weights.model.dims.hidden);
+        if (e.rank2) |*r2| e.weights.model.rank2 = r2.view();
+        errdefer if (e.rank2) |*r2| {
+            r2.deinit(gpa);
+            e.weights.model.rank2 = null;
         };
         _ = try steps.done(.{ 0, 0 }, .first);
         return e;
@@ -228,6 +297,10 @@ pub const Engine = struct {
         );
         e.graphs.deinit();
         if (e.tail) |*t| t.deinit();
+        if (e.rank2) |*r2| {
+            r2.deinit(e.gpa);
+            e.weights.model.rank2 = null;
+        }
         if (e.gdn) |p| {
             p.deinit();
             e.gpa.destroy(p);
@@ -456,6 +529,7 @@ pub const Engine = struct {
             held.stage = try forward.stageWith(&e.weights.model, &e.host, &segs, false, true);
         }
         e.stage_from = held.stage.?.from;
+        if (e.rank2) |*r2| try r2.setUniform(&e.driver, e.stream.handle, c.lora_active, tokens.len);
         const out = try forward.run(e.ops(&e.arena), &e.weights.model, &e.host, &segs, false, held.take());
         c.len += tokens.len;
         return out;
@@ -505,6 +579,7 @@ pub const Engine = struct {
         const began = nowNs(e.io);
         defer e.graphs.submit_ns += @intCast(nowNs(e.io) - began);
         e.graphs.rounds += 1;
+        if (e.rank2) |*r2| try r2.setSegs(&e.driver, e.stream.handle, segs);
         const ctx: Body = .{ .e = e, .segs = segs, .staged = staged };
         const entry = e.chosen orelse return body(ctx);
         e.chosen = null;

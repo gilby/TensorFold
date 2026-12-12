@@ -125,6 +125,8 @@ pub const Caches = struct {
     /// A drafter's tap ring (`ringBytes` + 8-byte self-pointer descriptor at `tap_desc`); null without a drafter.
     tap: ?hip.DeviceBuffer = null,
     tap_desc: u64 = 0,
+    /// Whether this stream activates the runtime rank-2 uncensored overlay (`TF_FLASHNEXT_LORA_ALIAS`).
+    lora_active: bool = false,
 
     pub fn init(
         gpa: std.mem.Allocator,

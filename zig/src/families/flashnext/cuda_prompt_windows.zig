@@ -75,6 +75,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const reads = pocket.reads(untaught, scales);
             defer e.taught_rows = 0;
             if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
+            if (e.rank2) |*r2| {
+                const lora_flags = try e.gpa.alloc(u8, total);
+                defer e.gpa.free(lora_flags);
+                var la: usize = 0;
+                for (wins) |w| {
+                    @memset(lora_flags[la..][0..w.ids.len], if (w.seq.lora_active) 1 else 0);
+                    la += w.ids.len;
+                }
+                try r2.setRows(e.stream.*, lora_flags);
+            }
             var p: batch.Pass(Tri) = .{
                 .gpa = e.gpa,
                 .io = e.io,

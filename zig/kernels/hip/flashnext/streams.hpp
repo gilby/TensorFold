@@ -356,4 +356,32 @@ extern "C" __global__ void tf_fn_ple_conv(const void* cin, const float* weight, 
     store(out, kind, i, load(h, kind, i) + rounded(load(gated, kind, i) + act, kind));
 }
 
+// Exact rank-2 post-branch orthogonal projection: y[r, j] -= scale * (d0 * b0[j] + d1 * b1[j])
+// Active iff row_active[r] != 0; inactive rows exit immediately (0-byte base parity, HIP-Graph safe).
+extern "C" __global__ void tf_fn_rank2_project(void* y, const float* b0, const float* b1,
+                                               const unsigned char* row_active, float scale, int kind,
+                                               int rows, int dims) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= rows) return;
+    if (row_active[r] == 0) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const long long base = static_cast<long long>(r) * dims;
+    float s0 = 0.f;
+    float s1 = 0.f;
+    for (int j = tid; j < dims; j += kFnThreads) {
+        const float v = load(y, kind, base + j);
+        s0 += v * b0[j];
+        s1 += v * b1[j];
+    }
+    __shared__ float scratch0[kFnWaves];
+    __shared__ float scratch1[kFnWaves];
+    const float c0 = fn_block_sum(s0, scratch0) * scale;
+    const float c1 = fn_block_sum(s1, scratch1) * scale;
+    for (int j = tid; j < dims; j += kFnThreads) {
+        const float v = load(y, kind, base + j);
+        store(y, kind, base + j, v - (c0 * b0[j] + c1 * b1[j]));
+    }
+}
+
 }  // namespace

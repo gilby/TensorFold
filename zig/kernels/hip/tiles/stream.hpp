@@ -129,6 +129,30 @@ __device__ inline void stream_codes(const uint32_t (&w)[Dec::kWords], typename T
             qp[8 * h + 6] = pack(f(p3, 0), f(p3, 1));
             qp[8 * h + 7] = pack(f(p3, 2), f(p3, 3));
         }
+    } else if constexpr (Dec::kWords == 8 && Dec::kGapPairs && !std::is_same_v<typename T::elem, __half>) {
+        // 8-bit BF16 pairs via hardware v_cvt_f32_ubyteN + v_perm_b32: 0-ULP bit-exact with stream_pair.
+        // Every word holds 4 unsigned bytes; pair 2*wd+0 is (byte 0, byte 2), pair 2*wd+1 is (byte 1, byte 3).
+        static_assert(Dec::gap() == 2);
+        static_assert(((Dec::template lo<I>() == 4 * (I >> 1) + (I & 1)) && ...));
+        auto f = [](uint32_t v, int b) {
+            uint32_t r;
+            switch (b) {
+                case 0: asm("v_cvt_f32_ubyte0 %0, %1" : "=v"(r) : "v"(v)); break;
+                case 1: asm("v_cvt_f32_ubyte1 %0, %1" : "=v"(r) : "v"(v)); break;
+                case 2: asm("v_cvt_f32_ubyte2 %0, %1" : "=v"(r) : "v"(v)); break;
+                default: asm("v_cvt_f32_ubyte3 %0, %1" : "=v"(r) : "v"(v)); break;
+            }
+            return r;
+        };
+        auto pack = [](uint32_t lo, uint32_t hi) {
+            return __builtin_bit_cast(typename T::pair, stream_pick(lo, hi, 1));
+        };
+#pragma unroll
+        for (int wd = 0; wd < 8; ++wd) {
+            const uint32_t v = w[wd];
+            qp[2 * wd + 0] = pack(f(v, 0), f(v, 2));
+            qp[2 * wd + 1] = pack(f(v, 1), f(v, 3));
+        }
     } else {
         ((qp[I] = Dec::template stream_pair<T, I>(w)), ...);
     }

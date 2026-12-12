@@ -181,15 +181,19 @@ tf_fn_hc_norm(const void* h, const void* branch, const void* inject, void* h_out
 }
 
 // From z [rows, low (+ streams with inject)] / streams: silu for the up projection, 2 sigmoid for the inject gates.
+// kind == 102 indicates z is pre-rounded BF16 (0-ULP bit-identical to rounded(z_f32[i], 2), halves DRAM bandwidth).
 extern "C" __global__ void tf_fn_hc_gates(const float* z, void* act, void* inject, int kind, int rows, int low,
                                           int streams) {
     const long long i = gid();
     const int width = low + (inject != nullptr ? streams : 0);
     if (i >= static_cast<long long>(rows) * width) return;
     const int r = static_cast<int>(i / width), c = static_cast<int>(i % width);
-    const float v = rounded(rounded(z[i], kind) / static_cast<float>(streams), kind);
-    if (c < low) store(act, kind, static_cast<long long>(r) * low + c, silu(v));
-    else store(inject, kind, static_cast<long long>(r) * streams + c - low, 2.f * rounded(sigmoid(v), kind));
+    const bool z_bf16 = (kind == 102);
+    const int eff_kind = z_bf16 ? 2 : kind;
+    const float zv = z_bf16 ? bf16_to_float(reinterpret_cast<const uint16_t*>(z)[i]) : rounded(z[i], eff_kind);
+    const float v = rounded(zv / static_cast<float>(streams), eff_kind);
+    if (c < low) store(act, eff_kind, static_cast<long long>(r) * low + c, silu(v));
+    else store(inject, eff_kind, static_cast<long long>(r) * streams + c - low, 2.f * rounded(sigmoid(v), eff_kind));
 }
 
 // Row r of x normed over all its `width` values (fp32 sums: each thread's strided values, then the block's sum).
@@ -256,26 +260,30 @@ extern "C" __global__ void tf_fn_hc_mix(const float* g, const void* x, void* mix
 }
 
 // 4-wide vectorized BF16 tf_fn_hc_mix: 0-ULP bit-exact with tf_fn_hc_mix, 4x fewer memory transactions.
+// Negative `streams` indicates `g` is stored as pre-rounded BF16 (0-ULP bit-exact, halves g DRAM traffic).
 extern "C" __global__ void tf_fn_hc_mix_bf16x4(const float* g, const void* x, void* mixed, int rows, int streams,
                                                int dims) {
     const long long vi = gid();
     const int nvec = dims >> 2;
     if (vi >= static_cast<long long>(rows) * nvec) return;
+    const bool g_bf16 = (streams < 0);
+    const int n_streams = g_bf16 ? -streams : streams;
     const long long r = vi / nvec;
     const int d4 = static_cast<int>(vi - r * nvec) << 2;
     const uint16_t* x16 = static_cast<const uint16_t*>(x);
+    const uint16_t* g16 = reinterpret_cast<const uint16_t*>(g);
     uint16_t* m16 = static_cast<uint16_t*>(mixed);
     float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
-    for (int s = 0; s < streams; ++s) {
-        const long long at = (r * streams + s) * dims + d4;
-        const float4 gv = *reinterpret_cast<const float4*>(g + at);
+    for (int s = 0; s < n_streams; ++s) {
+        const long long at = (r * n_streams + s) * dims + d4;
+        const float4 gv = g_bf16 ? load_bf16x4(g16 + at) : *reinterpret_cast<const float4*>(g + at);
         const float4 xv = load_bf16x4(x16 + at);
-        total.x += rounded(rounded(sigmoid(rounded(gv.x, 2)), 2) * xv.x, 2);
-        total.y += rounded(rounded(sigmoid(rounded(gv.y, 2)), 2) * xv.y, 2);
-        total.z += rounded(rounded(sigmoid(rounded(gv.z, 2)), 2) * xv.z, 2);
-        total.w += rounded(rounded(sigmoid(rounded(gv.w, 2)), 2) * xv.w, 2);
+        total.x += rounded(rounded(sigmoid(g_bf16 ? gv.x : rounded(gv.x, 2)), 2) * xv.x, 2);
+        total.y += rounded(rounded(sigmoid(g_bf16 ? gv.y : rounded(gv.y, 2)), 2) * xv.y, 2);
+        total.z += rounded(rounded(sigmoid(g_bf16 ? gv.z : rounded(gv.z, 2)), 2) * xv.z, 2);
+        total.w += rounded(rounded(sigmoid(g_bf16 ? gv.w : rounded(gv.w, 2)), 2) * xv.w, 2);
     }
-    const float inv = 1.f / static_cast<float>(streams);
+    const float inv = 1.f / static_cast<float>(n_streams);
     store_bf16x4(m16 + (vi << 2),
                  make_float4(total.x * inv, total.y * inv, total.z * inv, total.w * inv));
 }

@@ -40,9 +40,17 @@ __device__ void sparse_lanes(const float* q, const void* k, const void* v, const
     const long long head_base = static_cast<long long>(g) * cap * dims;
     const uint16_t* k16 = static_cast<const uint16_t*>(k);
     const uint16_t* v16 = static_cast<const uint16_t*>(v);
+#if TF_DEVICE_BF16_DOT2
+    const bool use_bf16_dot2 = (kKind == 2 && gridDim.y >= 16);
+#else
+    const bool use_bf16_dot2 = false;
+#endif
+    uint16_t* qs16 = reinterpret_cast<uint16_t*>(&qs[0][0]);
     for (int i = t; i < kSparseGroup * dims; i += kSparseWaves * 32) {
         const int h = i / dims, d = i % dims;
-        qs[h][d] = h < group ? q[(static_cast<long long>(r) * heads + g * group + h) * dims + d] * scale : 0.f;
+        const float qv = h < group ? q[(static_cast<long long>(r) * heads + g * group + h) * dims + d] * scale : 0.f;
+        if (use_bf16_dot2) qs16[h * kSparseMostDims + d] = float_to_bf16(qv);
+        else qs[h][d] = qv;
     }
     if (t < kSparseGroup) {
         m[t] = -INFINITY;
@@ -85,26 +93,50 @@ __device__ void sparse_lanes(const float* q, const void* k, const void* v, const
         for (int a = 0; a < kHeads; ++a) sc[a] = 0.f;
         const bool live = lane < tn[slot];
         if (tn[slot] > 0) {
+#if TF_DEVICE_BF16_DOT2
+            if (use_bf16_dot2) {
+                typedef __bf16 bf16x2_t __attribute__((ext_vector_type(2)));
 #pragma unroll 4
-            for (int d = 0; d < dims; d += 8) {
-                const uint4 w = *reinterpret_cast<const uint4*>(&kv[slot][lane][d]);
-                const float k0 = lanes_widen<kKind>(w.x & 0xffff), k1 = lanes_widen<kKind>(w.x >> 16);
-                const float k2 = lanes_widen<kKind>(w.y & 0xffff), k3 = lanes_widen<kKind>(w.y >> 16);
-                const float k4 = lanes_widen<kKind>(w.z & 0xffff), k5 = lanes_widen<kKind>(w.z >> 16);
-                const float k6 = lanes_widen<kKind>(w.w & 0xffff), k7 = lanes_widen<kKind>(w.w >> 16);
+                for (int d = 0; d < dims; d += 8) {
+                    const uint4 w = *reinterpret_cast<const uint4*>(&kv[slot][lane][d]);
+                    const bf16x2_t k01 = __builtin_bit_cast(bf16x2_t, w.x);
+                    const bf16x2_t k23 = __builtin_bit_cast(bf16x2_t, w.y);
+                    const bf16x2_t k45 = __builtin_bit_cast(bf16x2_t, w.z);
+                    const bf16x2_t k67 = __builtin_bit_cast(bf16x2_t, w.w);
 #pragma unroll
-                for (int a = 0; a < kHeads; ++a) {
-                    const int hi_a = min(h0 + a, kSparseGroup - 1);
-                    const float4 x0 = *reinterpret_cast<const float4*>(&qs[hi_a][d]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&qs[hi_a][d + 4]);
-                    sc[a] = fmaf(x0.x, k0, sc[a]);
-                    sc[a] = fmaf(x0.y, k1, sc[a]);
-                    sc[a] = fmaf(x0.z, k2, sc[a]);
-                    sc[a] = fmaf(x0.w, k3, sc[a]);
-                    sc[a] = fmaf(x1.x, k4, sc[a]);
-                    sc[a] = fmaf(x1.y, k5, sc[a]);
-                    sc[a] = fmaf(x1.z, k6, sc[a]);
-                    sc[a] = fmaf(x1.w, k7, sc[a]);
+                    for (int a = 0; a < kHeads; ++a) {
+                        const int hi_a = min(h0 + a, kSparseGroup - 1);
+                        const uint4 qv = *reinterpret_cast<const uint4*>(&qs16[hi_a * kSparseMostDims + d]);
+                        sc[a] = __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2_t, qv.x), k01, sc[a], false);
+                        sc[a] = __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2_t, qv.y), k23, sc[a], false);
+                        sc[a] = __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2_t, qv.z), k45, sc[a], false);
+                        sc[a] = __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2_t, qv.w), k67, sc[a], false);
+                    }
+                }
+            } else
+#endif
+            {
+#pragma unroll 4
+                for (int d = 0; d < dims; d += 8) {
+                    const uint4 w = *reinterpret_cast<const uint4*>(&kv[slot][lane][d]);
+                    const float k0 = lanes_widen<kKind>(w.x & 0xffff), k1 = lanes_widen<kKind>(w.x >> 16);
+                    const float k2 = lanes_widen<kKind>(w.y & 0xffff), k3 = lanes_widen<kKind>(w.y >> 16);
+                    const float k4 = lanes_widen<kKind>(w.z & 0xffff), k5 = lanes_widen<kKind>(w.z >> 16);
+                    const float k6 = lanes_widen<kKind>(w.w & 0xffff), k7 = lanes_widen<kKind>(w.w >> 16);
+#pragma unroll
+                    for (int a = 0; a < kHeads; ++a) {
+                        const int hi_a = min(h0 + a, kSparseGroup - 1);
+                        const float4 x0 = *reinterpret_cast<const float4*>(&qs[hi_a][d]);
+                        const float4 x1 = *reinterpret_cast<const float4*>(&qs[hi_a][d + 4]);
+                        sc[a] = fmaf(x0.x, k0, sc[a]);
+                        sc[a] = fmaf(x0.y, k1, sc[a]);
+                        sc[a] = fmaf(x0.z, k2, sc[a]);
+                        sc[a] = fmaf(x0.w, k3, sc[a]);
+                        sc[a] = fmaf(x1.x, k4, sc[a]);
+                        sc[a] = fmaf(x1.y, k5, sc[a]);
+                        sc[a] = fmaf(x1.z, k6, sc[a]);
+                        sc[a] = fmaf(x1.w, k7, sc[a]);
+                    }
                 }
             }
 #pragma unroll
@@ -585,9 +617,18 @@ __device__ void sparse_flash_wmma_body(const float* __restrict__ q, const void* 
         if (kr < cnt) {
             const long long at = head_base + static_cast<long long>(k0 + kr) * 256 + kc;
             if constexpr (!IS_Q8) {
-                const uint16_t* vp = v16 + at;
+                const uint4* vsrc = reinterpret_cast<const uint4*>(v16 + at);
 #pragma unroll
-                for (int j = 0; j < 16; ++j) smKV.smV_T[kc + j][kr] = __builtin_bit_cast(__bf16, vp[j]);
+                for (int q4 = 0; q4 < 2; ++q4) {
+                    const uint4 u = vsrc[q4];
+                    const uint32_t ws[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int wj = 0; wj < 4; ++wj) {
+                        const int c0 = kc + q4 * 8 + wj * 2;
+                        smKV.smV_T[c0 + 0][kr] = __builtin_bit_cast(__bf16, static_cast<uint16_t>(ws[wj] & 0xffffu));
+                        smKV.smV_T[c0 + 1][kr] = __builtin_bit_cast(__bf16, static_cast<uint16_t>(ws[wj] >> 16));
+                    }
+                }
             } else {
                 const float vsc = __half2float(__ushort_as_half(vs[s_head_base + static_cast<long long>(k0 + kr) * 8 + grp]));
                 const uint4 r4 = *reinterpret_cast<const uint4*>(vq8 + at);

@@ -149,8 +149,19 @@ pub const Backend = struct {
         return .{ .ptr = b, .vtable = &vtable };
     }
 
+    const default_window_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 16.0 },
+        .{ .width = 2, .ms = 17.5 },
+        .{ .width = 3, .ms = 18.5 },
+        .{ .width = 4, .ms = 19.5 },
+        .{ .width = 5, .ms = 20.5 },
+        .{ .width = 6, .ms = 21.5 },
+        .{ .width = 7, .ms = 22.5 },
+        .{ .width = 8, .ms = 23.5 },
+    };
+
     pub fn facts(_: *const Backend) lanes.Model {
-        return .{ .exact_width = window_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = engine.max_slots, .streams_exact = true };
+        return .{ .exact_width = window_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = engine.max_slots, .streams_exact = true, .window_costs = &default_window_costs };
     }
 
     pub fn admits(b: *const Backend, prompt: usize, max_new: usize) bool {

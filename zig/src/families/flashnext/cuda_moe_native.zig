@@ -91,14 +91,16 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return;
             }
             const owned = &native.experts;
+            // Tensor-sharded TP=2 holds all experts_n experts at half intermediate width (0% skew, 0 ownPicks, 0 s.y memset).
+            const tensor_sharded = native.world != 1 and owned.first == 0 and owned.count == experts_n;
             // Last id is skipped by routed kernels; at one rank the opt-in leaves it out of the routed plan.
-            const routed_only = self.k.forms.routed_plan and native.world == 1;
+            const routed_only = self.k.forms.routed_plan and (native.world == 1 or tensor_sharded);
             const e = owned.count + @as(usize, @intFromBool(!routed_only));
             const item_pairs = pairs - @as(usize, @intFromBool(routed_only)) * n;
             const skip: i32 = @intCast(owned.count);
-            const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
+            const picks = if (native.world == 1 or tensor_sharded) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
             const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
-            if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+            if (!(tensor_sharded and native.split_shared) and clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
             const nv4_pt = if (owned.format == .nvfp4) nvfp4_tile.size(self.k, n) else 0;
             const nv4_sx: ?cuda.nvfp4_shared.Shared = if (owned.format == .nvfp4 and nv4_pt == 16 and !owned.view().relu2)
                 nvfp4SharedTake(self, native, n)
@@ -107,17 +109,63 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const side = if (nv4_sx != null) null else try shared.fork(self, native, n);
             switch (owned.format) {
                 .nvfp4 => {
-                    const pt = nv4_pt;
-                    // Keep the interleaved 11-slot scan: only E and the routed launch bound change.
-                    try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
-                    const items = cuda.grouped.maxItems(item_pairs, e, pt);
-                    if (nv4_sx) |sh| {
-                        const sf = self.k.nvfp4.shared.?;
-                        try cuda.nvfp4_shared.launchUp(&self.k.nvfp4, sf, self.stream, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, sh, n);
-                        try cuda.nvfp4_shared.launchDown(&self.k.nvfp4, sf, self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, sh, n);
+                    if (self.k.native_lane.sm70_cublas != null and owned.rot_up_seed == 0 and owned.rot_dn_seed == 0) {
+                        const sc = self.k.native_lane.sm70_cublas.?;
+                        if (!owned.view().relu2) {
+                            const pt: usize = if (n <= 32) 8 else 64;
+                            if (sc.w6_moe and pt == 8 and pairs <= 256 and e <= 257) {
+                                try sc.runAlignSmall(self.stream, picks, pairs, e, pt, plan);
+                            } else {
+                                try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+                            }
+                            const items = cuda.grouped.maxItems(item_pairs, e, pt);
+                            const mixed_f16: u64 = if (self.mixed_f16 and n <= 32) sc.f16Mixed() else 0;
+                            try sc.runQpn2Moe(self.stream, s.mixed, mixed_f16, owned.view(), plan, s.moe_act, s.y, n, items, s.slots, skip);
+                        } else {
+                            const pt = nv4_pt;
+                            try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+                            const items = cuda.grouped.maxItems(item_pairs, e, pt);
+                            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+                        }
                     } else {
-                        try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
-                        try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+                        const pt = nv4_pt;
+                        // Keep the interleaved 11-slot scan: only E and the routed launch bound change.
+                        try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+                        const items = cuda.grouped.maxItems(item_pairs, e, pt);
+                        const up_x = if (owned.rot_up_seed != 0) blk: {
+                            try launchFwht128(self, s.mixed, s.mixed_rot, n, dims, owned.rot_up_seed);
+                            break :blk s.mixed_rot;
+                        } else s.mixed;
+                        if (nv4_sx) |sh| {
+                            const sf = self.k.nvfp4.shared.?;
+                            try cuda.nvfp4_shared.launchUp(&self.k.nvfp4, sf, self.stream, .{ .x = up_x, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, sh, s.mixed, n);
+                            if (owned.rot_dn_seed != 0) try launchFwht128(self, s.moe_act, s.moe_act, pairs, owned.width, owned.rot_dn_seed);
+                            try cuda.nvfp4_shared.launchDown(&self.k.nvfp4, sf, self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, sh, n);
+                        } else {
+                            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = up_x, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                            if (owned.rot_dn_seed != 0) try launchFwht128(self, s.moe_act, s.moe_act, pairs, owned.width, owned.rot_dn_seed);
+                            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+                        }
+                    }
+                },
+                .e2m3 => {
+                    const prompt = nvfp4_tile.size(self.k, n) != 16;
+                    const tile: usize = if (prompt) cuda.experts.promptTile(.e2m3) else 16;
+                    try self.k.router.route(self.stream, picks, pairs, e, tile, plan);
+                    const items = cuda.grouped.maxItems(item_pairs, e, tile);
+                    const up_x = if (owned.rot_up_seed != 0) blk: {
+                        try launchFwht128(self, s.mixed, s.mixed_rot, n, dims, owned.rot_up_seed);
+                        break :blk s.mixed_rot;
+                    } else s.mixed;
+                    if (prompt) {
+                        try self.k.e2m3.runPrompt(self.stream, .up, .{ .x = up_x, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                        if (owned.rot_dn_seed != 0) try launchFwht128(self, s.moe_act, s.moe_act, pairs, owned.width, owned.rot_dn_seed);
+                        try self.k.e2m3.runPrompt(self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+                    } else {
+                        try self.k.e2m3.run(self.stream, .up, .{ .x = up_x, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                        if (owned.rot_dn_seed != 0) try launchFwht128(self, s.moe_act, s.moe_act, pairs, owned.width, owned.rot_dn_seed);
+                        try self.k.e2m3.run(self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
                     }
                 },
                 .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots, native.world),
@@ -137,8 +185,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
             if (native.world != 1) {
                 const collective = self.m.collective orelse return error.TensorParallelUnavailable;
-                if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
-                try collective.sum(self.stream, s.y, pairs * dims);
+                try @import("cuda_batch_moe.zig").NS(S).sumSlots(self, 0, n);
+                try collective.sum(self.stream, s.moe_f32, n * dims);
+                self.pending_f32 = true;
             }
         }
 
@@ -148,9 +197,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         }
 
         fn nvfp4SharedTake(self: anytype, native: *const mixed.Owned, n: usize) ?cuda.nvfp4_shared.Shared {
+            if (cuda.kernels.built_sm == 70 or self.k.native_lane.sm70_cublas != null) return null;
             if (!nvfp4SharedEnabled()) return null;
             if (self.k.nvfp4.shared == null or self.k.nvfp4.warps != 4) return null;
-            if (native.world != 1 or native.rank != 0 or native.split_shared) return null;
+            if (native.rank != 0 or native.split_shared) return null;
             const s = self.s;
             const sh: cuda.nvfp4_shared.Shared = .{
                 .gate = native.shared[0].native orelse return null,
@@ -161,6 +211,24 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .ldy = s.slots * dims,
             };
             return if (cuda.nvfp4_shared.fits(sh, n, dims)) sh else null;
+        }
+
+        /// Online orthonormal 1D FWHT-128 activation transform (safe in-place when x_out == x_in).
+        fn launchFwht128(self: anytype, x_in: u64, x_out: u64, rows: usize, k_cols: usize, seed: u64) !void {
+            if (rows == 0 or k_cols == 0) return;
+            var a: cuda.Args = .{};
+            a.add(x_in);
+            a.add(x_out);
+            a.add(@as(i32, @intCast(rows)));
+            a.add(@as(i32, @intCast(k_cols)));
+            a.add(@as(i32, @intCast(k_cols)));
+            a.add(@as(i32, @intCast(k_cols)));
+            a.add(seed);
+            try cuda.launch.launch(self.k.fwht128, .{
+                .pdl = self.k.pdl,
+                .grid = .{ .x = @intCast(rows), .y = @intCast(k_cols / 128), .z = 1 },
+                .block = .{ .x = 32, .y = 1, .z = 1 },
+            }, self.stream, &a);
         }
 
         /// Rank 0 down/sharedScatter write every MoE slot; other ranks need y cleared for the rank sum.

@@ -26,7 +26,7 @@ struct WStage {
   uint4 s[M];
 };
 
-template <int M, int RT>
+template <int M, int RT, bool DO_HI = true>
 __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WStage<M>& st, const char* xs, int lane) {
   const int gq = lane >> 2, t = lane & 3;
   const uint4* x4 = reinterpret_cast<const uint4*>(xs);
@@ -41,6 +41,40 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
       xb[r][h] = reinterpret_cast<const uint2*>(x4 + xchunk(r1, u >> 1))[u & 1];
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  qmm_frag::Sm70A pa[RT][2];
+#pragma unroll
+  for (int r = 0; r < RT; ++r)
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+      pa[r][h] = qmm_frag::sm70_prep_a<true, (RT > 1 || DO_HI)>(xa[r][h].x, xb[r][h].x, xa[r][h].y, xb[r][h].y);
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        const uint32_t word = comp(st.w[m], j);
+        const qmm_frag::Sm70B pb = qmm_frag::sm70_prep_b<false>(
+            tf_common::fp4pair_h2_sm70(word, 8 * h), tf_common::fp4pair_h2_sm70(word, 8 * h + 4));
+        const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
+        const int sh = (j & 1) * 16;
+        const float s0 = e4m3f((sw >> sh) & 0xFFu);
+        const float s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
+#pragma unroll
+        for (int r = 0; r < RT; ++r) {
+          float p[4];
+          qmm_frag::sm70_mma_prepped<false, (RT > 1 || DO_HI)>(p, pa[r][h], pb);
+          float(&a)[4] = acc[m][r][j];
+          a[0] = fmaf(p[0], s0, a[0]);
+          a[1] = fmaf(p[1], s1, a[1]);
+          if constexpr (RT > 1 || DO_HI) {
+            a[2] = fmaf(p[2], s0, a[2]);
+            a[3] = fmaf(p[3], s1, a[3]);
+          }
+        }
+      }
+#else
   constexpr int NF = M * 2 * NTW;
   float pp[2][RT][4];
   float sc[2][2];
@@ -69,6 +103,7 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
       }
     }
   }
+#endif
 }
 
 template <int M, int EPI, int WARPS, int RT, int S>
@@ -140,7 +175,16 @@ __device__ __forceinline__ void qchunk(char* smem, const __nv_bfloat16* __restri
         st.w[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + lane) * 16);
         st.s[m] = *reinterpret_cast<const uint4*>(wsm + (m * BLOCK4 + 32 + t) * 16);
       }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      if constexpr (RT == 1) {
+        if (cnt - r0 <= 8) scompute<M, 1, false>(acc, st, base, lane);
+        else scompute<M, 1, true>(acc, st, base, lane);
+      } else {
+        scompute<M, RT, true>(acc, st, base, lane);
+      }
+#else
       scompute<M, RT>(acc, st, base, lane);
+#endif
     }
   }
   cp_wait<0>();

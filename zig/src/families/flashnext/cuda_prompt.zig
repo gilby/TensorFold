@@ -473,9 +473,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const has_media = for (seqs) |q| {
                     if (q.media != null) break true;
                 } else false;
-                if (e.prof == null and e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
+                const graph_ok = if (e.collective) |c| (e.layers[0].dense_cut == null or c.shm != null) else true;
+                if (e.prof == null and round_graph.enabled() and !has_media and graph_ok) {
                     const key = try round_graph.Key.init(seqs, s.ids, scores, out);
-                    e.collective.?.round_graph = &e.round_graph;
+                    if (e.collective) |c| c.round_graph = &e.round_graph;
                     try e.round_graph.run(key, &p, ids);
                 } else try p.chunk(ids, 0, null);
                 try e.complete();

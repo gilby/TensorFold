@@ -352,7 +352,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 // Borrows immutable ids and post-init ngram readers until defer ahead.join() runs before return.
                 var ahead = self.engine.ngram.warmAsync(ids, cut.stop, @min(ids.len, cut.stop + rows));
                 defer ahead.join();
-                if (self.dflash) |df| try df.prefillLane(Tri, self.tri(), self.engine, self.stream, &l.seq, &l.dflash, ids, at, cut.stop, marks, last) else if (l.draft) |*d| {
+                if (self.dflash) |df| try df.prefillLaneRanks(Tri, self.tri(), self.ranks, self.engine, self.stream, &l.seq, &l.dflash, ids, at, cut.stop, marks, last) else if (l.draft) |*d| {
                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
                 } else if (self.ranks) |r| {
                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
@@ -516,7 +516,7 @@ pub fn Namespace(comptime S: flashnext_geom.Shape, comptime Tri: type) type {
                 if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
                 for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
                 const l = try self.lane(w.stream);
-                if (l.draft) |*d| try (if (self.dflash) |df| df.keepLane(self.engine, self.stream, &l.seq, d, &l.dflash, path.len) else self.ops().rollback(&l.seq, d, path.len)) else if (path.len != w.rows()) return error.CannotRewind;
+                if (l.draft) |*d| try (if (self.dflash) |df| df.keepLaneRanks(Tri, self.tri(), self.ranks, self.engine, self.stream, &l.seq, d, &l.dflash, path.len) else self.ops().rollback(&l.seq, d, path.len)) else if (path.len != w.rows()) return error.CannotRewind;
             }
         }
 

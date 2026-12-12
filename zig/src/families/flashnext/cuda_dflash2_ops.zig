@@ -15,6 +15,7 @@ pub const AttendArgs = extern struct {
     ring: u32,
     chunks: u32,
     scale: f32,
+    causal: u32 = 0,
 };
 pub const ActArgs = extern struct { count: u32 };
 pub const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
@@ -36,6 +37,7 @@ pub fn chunks(keys: u32) !u32 {
 pub const max_batch_lanes: usize = 8;
 pub const max_batch_rows: usize = cfg.block_size * max_batch_lanes; // 64
 pub const max_batch_draft_rows: usize = cfg.draft_rows * max_batch_lanes; // 56
+pub const max_top_k: usize = 24;
 
 pub const Kernels = struct {
     mod: cuda.Module,
@@ -207,18 +209,26 @@ pub fn packDraftX(k: *const Kernels, s: cuda.Stream, x: u64, out: u64, lanes_n: 
 }
 
 pub fn topkMap(k: *const Kernels, s: cuda.Stream, logits: u64, vocab_map: u64, vocab_len: usize, vals: u64, ids: u64, rows: usize) !void {
-    if (rows == 0 or rows > max_batch_draft_rows) return error.DFlash2Shape;
+    return topkMapK(k, s, logits, vocab_map, vocab_len, vals, ids, rows, cfg.top_k);
+}
+
+pub fn topkMapK(k: *const Kernels, s: cuda.Stream, logits: u64, vocab_map: u64, vocab_len: usize, vals: u64, ids: u64, rows: usize, top_k: u32) !void {
+    if (rows == 0 or rows > max_batch_draft_rows or top_k == 0 or top_k > max_top_k) return error.DFlash2Shape;
     var a: cuda.Args = .{};
     a.add(logits);
     a.add(vocab_map);
-    a.add(TopkArgs{ .rows = @intCast(rows), .vocab = @intCast(vocab_len), .k = cfg.top_k, .stride = @intCast(vocab_len) });
+    a.add(TopkArgs{ .rows = @intCast(rows), .vocab = @intCast(vocab_len), .k = top_k, .stride = @intCast(vocab_len) });
     a.add(vals);
     a.add(ids);
     try go(k.topk_map_fn, s, .{ .x = @intCast(rows) }, 256, &a);
 }
 
 pub fn walkBatch(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pred_cb: u64, succ_cb: u64, smeta: u64, seq: u64, probs: u64, lanes_n: usize, c: *const cfg.Config) !void {
-    if (lanes_n == 0 or lanes_n > max_batch_lanes) return error.DFlash2Shape;
+    return walkBatchK(k, s, vals, ids, hid, pred_cb, succ_cb, smeta, seq, probs, lanes_n, cfg.top_k, c);
+}
+
+pub fn walkBatchK(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pred_cb: u64, succ_cb: u64, smeta: u64, seq: u64, probs: u64, lanes_n: usize, top_k: u32, c: *const cfg.Config) !void {
+    if (lanes_n == 0 or lanes_n > max_batch_lanes or top_k == 0 or top_k > max_top_k) return error.DFlash2Shape;
     var a: cuda.Args = .{};
     a.add(vals);
     a.add(ids);
@@ -226,7 +236,7 @@ pub fn walkBatch(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u6
     a.add(pred_cb);
     a.add(succ_cb);
     a.add(smeta);
-    a.add(WalkArgs{ .slots = cfg.draft_rows, .rank = cfg.rank, .top = cfg.top_k, .vocab = cfg.vocab, .softcap = c.softcap });
+    a.add(WalkArgs{ .slots = cfg.draft_rows, .rank = cfg.rank, .top = top_k, .vocab = cfg.vocab, .softcap = c.softcap });
     a.add(seq);
     a.add(probs);
     try go(k.walk_batch_fn, s, .{ .x = @intCast(lanes_n) }, 256, &a);

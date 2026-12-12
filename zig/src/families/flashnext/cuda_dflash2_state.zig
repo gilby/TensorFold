@@ -52,8 +52,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 n * cfg.intermediate * bf,
                 d * cfg.vocab * bf,
                 d * cfg.rank * bf,
-                d * cfg.top_k * 4,
-                d * cfg.top_k * 4,
+                d * 24 * 4,
+                d * 24 * 4,
                 n * 4,
                 d * 4,
                 cfg.layers_n * max_batch_lanes * 8,
@@ -200,7 +200,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (l.graph_exec) |*g| g.deinit();
                 l.graph_exec = null;
                 l.graph_chunks = 0;
-                l.recent_non_ascii = 0;
             }
 
             pub fn deinit(l: *Lane) void {

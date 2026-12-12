@@ -23,8 +23,8 @@ const max_chunks = (cfg.window_size + cfg.block_size + 127) / 128;
 
 const scratch_fields = [_][]const u8{
     "ids",  "resid", "x",  "xc",   "dyn", "q_raw", "k_raw",  "v_raw", "q",    "kb",  "vb",  "part",
-    "attn", "y",     "yc", "gate", "up",  "act",   "logits", "hid",   "tval", "tid", "seq", "fcx",
-    "hctx", "ck",    "cv",
+    "attn", "y",     "yc", "gate", "up",  "act",   "logits", "hid",   "tval", "tid", "seq", "meta",
+    "fcx",  "hctx",  "ck", "cv",
 };
 
 fn scratchSizes() [scratch_fields.len]usize {
@@ -56,6 +56,7 @@ fn scratchSizes() [scratch_fields.len]usize {
         d * cfg.top_k * 4,
         d * cfg.top_k * 4,
         n * 4,
+        32,
         a * cfg.hidden * bf,
         a * cfg.hidden * bf,
         a * cfg.kv_width * bf,
@@ -97,6 +98,7 @@ const Scratch = struct {
     tval: cuda.DeviceBuffer,
     tid: cuda.DeviceBuffer,
     seq: cuda.DeviceBuffer,
+    meta: cuda.DeviceBuffer,
     fcx: cuda.DeviceBuffer,
     hctx: cuda.DeviceBuffer,
     ck: cuda.DeviceBuffer,
@@ -127,6 +129,14 @@ const Lane = struct {
     end: u64 = 0,
     held: [cfg.block_size - 1]u32 = @splat(0),
     held_len: u32 = 0,
+    graph_exec: ?cuda.graph.Exec = null,
+    graph_chunks: u32 = 0,
+
+    fn clearGraph(l: *Lane) void {
+        if (l.graph_exec) |*ge| ge.deinit();
+        l.graph_exec = null;
+        l.graph_chunks = 0;
+    }
 
     fn init(d: *const cuda.Driver) !Lane {
         var l: Lane = undefined;
@@ -138,6 +148,8 @@ const Lane = struct {
         l.from = 0;
         l.end = 0;
         l.held_len = 0;
+        l.graph_exec = null;
+        l.graph_chunks = 0;
         for (0..cfg.layers_n) |i| {
             l.k[i] = try cuda.DeviceBuffer.alloc(d, cfg.ring_size * cfg.kv_width * 2);
             errdefer l.k[i].free();
@@ -149,6 +161,7 @@ const Lane = struct {
     }
 
     fn deinit(l: *Lane) void {
+        l.clearGraph();
         for (0..cfg.layers_n) |i| {
             l.k[i].free();
             l.v[i].free();
@@ -180,6 +193,8 @@ pub const Drafter = struct {
     loaded: weights.Weights,
     kernels: ops.Kernels,
     scratch: Scratch,
+    head_nvfp4: ?cuda.nvfp4.OwnedQpn2 = null,
+    graph_on: bool = true,
     contexts: std.AutoHashMapUnmanaged(*Stream, usize) = .empty,
     lanes: [engine.max_slots]?Lane = @splat(null),
     used: [engine.max_slots]bool = @splat(false),
@@ -197,20 +212,55 @@ pub const Drafter = struct {
         errdefer kernels.unload();
         var scratch = try Scratch.init(target.d);
         errdefer scratch.deinit();
+        const envBool = struct {
+            fn f(name: [*:0]const u8, default_val: bool) bool {
+                if (std.c.getenv(name)) |raw| {
+                    const sv = std.mem.span(raw);
+                    if (std.mem.eql(u8, sv, "0") or std.mem.eql(u8, sv, "false")) return false;
+                    if (std.mem.eql(u8, sv, "1") or std.mem.eql(u8, sv, "true")) return true;
+                }
+                return default_val;
+            }
+        }.f;
+        const graph_on = envBool("TF_INKLING2_DFLASH2_GRAPH", true);
+        const nvfp4_head_on = envBool("TF_INKLING2_DFLASH2_NVFP4_HEAD", true);
+        var head_nvfp4: ?cuda.nvfp4.OwnedQpn2 = null;
+        errdefer if (head_nvfp4) |*h| h.deinit();
+        if (cuda.kernels.built_sm == 70) {
+            if (target_kernels.sm70_cublas) |sc| {
+                // Ensure Sm70Cublas staging buffers exist BEFORE CUDA Graph capture in warm()!
+                try sc.ensureBufs();
+                if (nvfp4_head_on) {
+                    head_nvfp4 = cuda.nvfp4.quantizeBf16DeviceQpn2(gpa, target.d, target.w.unembed, cfg.padded_vocab, cfg.hidden) catch null;
+                }
+            }
+        }
         const d = try gpa.create(Drafter);
         errdefer gpa.destroy(d);
-        d.* = .{ .gpa = gpa, .target = target, .target_kernels = target_kernels, .s = s, .config = c, .loaded = loaded, .kernels = kernels, .scratch = scratch };
+        d.* = .{
+            .gpa = gpa,
+            .target = target,
+            .target_kernels = target_kernels,
+            .s = s,
+            .config = c,
+            .loaded = loaded,
+            .kernels = kernels,
+            .scratch = scratch,
+            .head_nvfp4 = head_nvfp4,
+            .graph_on = graph_on,
+        };
         errdefer d.contexts.deinit(gpa);
         try d.reserve(1);
         errdefer for (&d.lanes) |*lane| if (lane.*) |*l| l.deinit();
         try d.warm();
-        std.log.info("inkling2 CUDA DFlash2: loaded {s} (block={d}, top_k={d}, block_ms={d:.2})", .{ dir, c.block, c.top_k, d.step_ms * 7.0 });
+        std.log.info("inkling2 CUDA DFlash2: loaded {s} (block={d}, top_k={d}, block_ms={d:.2}, graph={}, nvfp4_head={})", .{ dir, c.block, c.top_k, d.step_ms * 7.0, graph_on, d.head_nvfp4 != null });
         return d;
     }
 
     pub fn deinit(d: *Drafter) void {
         d.s.synchronize() catch {};
         for (&d.lanes) |*lane| if (lane.*) |*l| l.deinit();
+        if (d.head_nvfp4) |*h| h.deinit();
         d.contexts.deinit(d.gpa);
         d.scratch.deinit();
         d.kernels.unload();
@@ -257,8 +307,7 @@ pub const Drafter = struct {
 
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const d = cast(ptr);
-        // a lone round drafts; a shared round decodes plain: one block pass a stream costs more than its drafts save
-        return .{ .fixed_block = true, .depth = cfg.block_size - 1, .step_ms = d.step_ms, .prior = &draft_prior, .plain_guard = false, .shared_heads = false, .stream_bytes = @intCast(streamBytes()) };
+        return .{ .fixed_block = true, .depth = cfg.block_size - 1, .step_ms = d.step_ms, .prior = &draft_prior, .plain_guard = false, .shared_heads = true, .stream_bytes = @intCast(streamBytes()) };
     }
 
     fn openFn(ptr: *anyopaque, stream: *Stream) anyerror!void {
@@ -344,27 +393,14 @@ pub const Drafter = struct {
         }
     }
 
-    fn encodeBlock(d: *Drafter, lane: *Lane, pending: u32, anchor: u64) !void {
-        if (anchor > std.math.maxInt(u32) - cfg.block_size or lane.from > anchor) return error.DraftContextGap;
+    fn encodeBlockBody(d: *Drafter, lane: *Lane, chunk_count: u32) !void {
         const s = &d.scratch;
-        var ids: [cfg.block_size]u32 = @splat(d.config.mask);
-        ids[0] = pending;
-        try s.ids.uploadAsync(0, std.mem.sliceAsBytes(&ids), d.s.handle);
-        try s.seq.uploadAsync(0, std.mem.asBytes(&pending), d.s.handle);
         try ops.embed(&d.kernels, d.s, s.ids.ptr, d.target.w.embed, d.target.w.embed_norm, s.resid.ptr, cfg.block_size, true, &d.config);
-        const lo = @max(lane.from, (anchor + 1) -| cfg.window_size);
-        const retained: u32 = @intCast(anchor - lo);
-        const keys = retained + cfg.block_size;
         const a: ops.AttendArgs = .{
             .rows = cfg.block_size,
-            .anchor = @intCast(anchor),
-            .from = @intCast(lane.from),
-            .lo = @intCast(lo),
-            .retained = retained,
-            .keys = keys,
             .window = cfg.window_size,
             .ring = cfg.ring_size,
-            .chunks = try ops.chunks(keys),
+            .chunks = chunk_count,
             .scale = 1.0 / @sqrt(128.0),
         };
         for (d.loaded.layers, 0..) |layer, i| {
@@ -374,8 +410,8 @@ pub const Drafter = struct {
             try d.linear(layer.q_proj, s.xc.ptr, s.q_raw.ptr, cfg.block_size, cfg.query_width, cfg.hidden);
             try d.linear(layer.k_proj, s.xc.ptr, s.k_raw.ptr, cfg.block_size, cfg.kv_width, cfg.hidden);
             try d.linear(layer.v_proj, s.xc.ptr, s.v_raw.ptr, cfg.block_size, cfg.kv_width, cfg.hidden);
-            try ops.blockQkv(&d.kernels, d.s, s.q_raw.ptr, s.k_raw.ptr, s.v_raw.ptr, layer.q_norm, layer.k_norm, s.q.ptr, s.kb.ptr, s.vb.ptr, anchor, &d.config);
-            try ops.attend(&d.kernels, d.s, s.q.ptr, s.kb.ptr, s.vb.ptr, lane.k[i].ptr, lane.v[i].ptr, s.part.ptr, s.attn.ptr, a);
+            try ops.blockQkv(&d.kernels, d.s, s.q_raw.ptr, s.k_raw.ptr, s.v_raw.ptr, layer.q_norm, layer.k_norm, s.meta.ptr, s.q.ptr, s.kb.ptr, s.vb.ptr, &d.config);
+            try ops.attend(&d.kernels, d.s, s.q.ptr, s.kb.ptr, s.vb.ptr, lane.k[i].ptr, lane.v[i].ptr, s.meta.ptr, s.part.ptr, s.attn.ptr, a);
             try d.linear(layer.o_proj, s.attn.ptr, s.y.ptr, cfg.block_size, cfg.hidden, cfg.query_width);
             try ops.conv(&d.kernels, d.s, s.y.ptr, s.dyn.ptr, layer.attn_conv.base, s.yc.ptr, cfg.block_size, 1);
             try ops.norm(&d.kernels, d.s, s.resid.ptr, s.yc.ptr, layer.post_norm, s.x.ptr, cfg.block_size, true, &d.config);
@@ -390,10 +426,60 @@ pub const Drafter = struct {
         try ops.norm(&d.kernels, d.s, s.resid.ptr, s.yc.ptr, d.loaded.norm, s.x.ptr, cfg.block_size, true, &d.config);
         const draft_rows = cfg.block_size - 1;
         const x_draft = s.x.ptr + cfg.hidden * 2;
-        try d.linear(d.target.w.unembed, x_draft, s.logits.ptr, draft_rows, cfg.padded_vocab, cfg.hidden);
+        var head_done = false;
+        if (d.head_nvfp4) |h| {
+            if (d.target_kernels.sm70_cublas) |sc| {
+                head_done = try sc.tryMatmul(d.s, x_draft, cfg.hidden, draft_rows, h.w, s.logits.ptr, .bf16);
+            }
+        }
+        if (!head_done) try d.linear(d.target.w.unembed, x_draft, s.logits.ptr, draft_rows, cfg.padded_vocab, cfg.hidden);
         try d.linear(d.loaded.hidden_proj, x_draft, s.hid.ptr, draft_rows, cfg.rank, cfg.hidden);
         try ops.topk(&d.kernels, d.s, s.logits.ptr, s.tval.ptr, s.tid.ptr, draft_rows);
         try ops.walk(&d.kernels, d.s, s.tval.ptr, s.tid.ptr, s.hid.ptr, d.loaded.pred_cb, d.loaded.succ_cb, s.seq.ptr, &d.config);
+    }
+
+    fn encodeBlock(d: *Drafter, lane: *Lane, pending: u32, anchor: u64) !void {
+        if (anchor > std.math.maxInt(u32) - cfg.block_size or lane.from > anchor) return error.DraftContextGap;
+        const s = &d.scratch;
+        var ids: [cfg.block_size]u32 = @splat(d.config.mask);
+        ids[0] = pending;
+        const lo = @max(lane.from, (anchor + 1) -| cfg.window_size);
+        const retained: u32 = @intCast(anchor - lo);
+        const keys = retained + cfg.block_size;
+        const meta: ops.DraftMeta = .{
+            .anchor = @intCast(anchor),
+            .from = @intCast(lane.from),
+            .lo = @intCast(lo),
+            .retained = retained,
+            .keys = keys,
+        };
+        try s.ids.uploadAsync(0, std.mem.sliceAsBytes(&ids), d.s.handle);
+        try s.seq.uploadAsync(0, std.mem.asBytes(&pending), d.s.handle);
+        try s.meta.uploadAsync(0, std.mem.asBytes(&meta), d.s.handle);
+        const raw_chunks = try ops.chunks(keys);
+        const cc: u32 = if (cuda.kernels.built_sm == 70)
+            (if (raw_chunks <= 4) 4 else if (raw_chunks <= 8) 8 else 17)
+        else
+            raw_chunks;
+        if (!d.graph_on) return d.encodeBlockBody(lane, cc);
+        if (lane.graph_exec == null or lane.graph_chunks != cc) {
+            lane.clearGraph();
+            try cuda.graph.beginCapture(d.s, .thread_local);
+            d.encodeBlockBody(lane, cc) catch |err| {
+                if (cuda.graph.endCapture(d.s)) |g| {
+                    var discarded = g;
+                    discarded.deinit();
+                } else |_| {}
+                return err;
+            };
+            var graph = try cuda.graph.endCapture(d.s);
+            defer graph.deinit();
+            lane.graph_exec = try graph.instantiate();
+            errdefer lane.clearGraph();
+            try lane.graph_exec.?.upload(d.s);
+            lane.graph_chunks = cc;
+        }
+        try lane.graph_exec.?.launchOn(d.s);
     }
 
     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {

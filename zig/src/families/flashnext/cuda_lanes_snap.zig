@@ -101,12 +101,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         if (self.dflash != null) try dflash2.Drafter.flushLate(self.engine, self.stream, &l.seq, d) else try self.ops().flushLate(&l.seq, d);
                     }
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
-                    if (self.ranks) |r| return try r.save(&l.seq, mtp_d);
                     if (self.dflash != null) if (l.dflash) |*dl| {
                         if (dl.end != at) return error.NotAtMark;
                     };
-                    const saved = try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, mtp_d);
-                    errdefer snap.drop(self.gpa, self.stream, saved);
+                    const saved = if (self.ranks) |r| try r.save(&l.seq, mtp_d) else try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, mtp_d);
+                    errdefer if (self.ranks) |r| r.dropSaved(saved) else snap.drop(self.gpa, self.stream, saved);
                     if (self.dflash != null) if (l.dflash) |*dl| {
                         var buf = try @import("cuda").DeviceBuffer.alloc(self.engine.driver, dflash2.ringBytes());
                         errdefer buf.free();
@@ -155,8 +154,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const kept: *snap.Snap = @ptrCast(@alignCast(saved));
                     const mtp_d = if (self.head != null) (if (l.draft) |*d| d else null) else null;
                     if (l.dflash != null and (kept.dflash_buf == null or kept.dflash_end != kept.at)) return error.NoHeadState;
-                    if (self.ranks) |r| return r.restore(&l.seq, mtp_d, kept);
-                    try snap.restore(self.stream, &l.seq, mtp_d, kept);
+                    if (self.ranks) |r| try r.restore(&l.seq, mtp_d, kept) else try snap.restore(self.stream, &l.seq, mtp_d, kept);
                     if (l.dflash) |*dl| {
                         try dl.restoreRings(self.stream, kept.dflash_buf.?.ptr, kept.dflash_from, kept.dflash_end);
                         try self.stream.synchronize();

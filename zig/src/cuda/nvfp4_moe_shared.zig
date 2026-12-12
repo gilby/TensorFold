@@ -123,8 +123,8 @@ fn makeArgs(sh: Shared, x: u64, x_stride: usize, rows: usize, dims: usize, extra
     };
 }
 
-/// Fused NVFP4 routed gate-up + shared gate-up-SwiGLU in one 4-warp launch.
-pub fn launchUp(e: *const Nvfp4Experts, f: Fns, s: Stream, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32, sh: Shared, rows: usize) !void {
+/// Fused NVFP4 routed gate-up + shared gate-up-SwiGLU in one 4-warp launch (`sh_x` may differ from `in.x` when routed experts are FWHT-rotated).
+pub fn launchUp(e: *const Nvfp4Experts, f: Fns, s: Stream, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32, sh: Shared, sh_x: u64, rows: usize) !void {
     _ = e;
     const kg = l.dims / 32;
     const nb = l.width / Nvfp4Experts.cols;
@@ -144,7 +144,7 @@ pub fn launchUp(e: *const Nvfp4Experts, f: Fns, s: Stream, in: Rows, l: Layer, p
     a.add(@as(i32, @intCast(l.width)));
     a.add(l.limit);
     a.add(skip);
-    a.add(makeArgs(sh, in.x, in.stride, rows, l.dims, extra));
+    a.add(makeArgs(sh, sh_x, in.stride, rows, l.dims, extra));
     const func = if (use_half) f.up_half else f.up_waves;
     try launch_.launch(func, .{ .grid = .{ .x = @intCast(rgrid + extra), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
 }

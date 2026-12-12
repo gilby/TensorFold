@@ -257,7 +257,11 @@ pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
         defer gpa.free(codes);
         const scales = try gpa.alloc(u8, cuda.e2m3.padded(n) * (k / 32));
         defer gpa.free(scales);
-        try cuda.e2m3.quantizeMxfp8ToTiles(gpa, codes, scales, w.bytes, s.bytes, n, k);
+        if (cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70) {
+            try cuda.e2m3.quantizeMxfp8ToQpn6(gpa, codes, scales, w.bytes, s.bytes, n, k);
+        } else {
+            try cuda.e2m3.quantizeMxfp8ToTiles(gpa, codes, scales, w.bytes, s.bytes, n, k);
+        }
         var p = Projection.empty(driver);
         p.w = try cuda.DeviceBuffer.fromHost(driver, codes);
         errdefer p.w.free();
@@ -298,8 +302,13 @@ pub fn e2m3(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safetens
     defer gpa.free(codes);
     const scales = try gpa.alloc(u8, cuda.e2m3.padded(n) * (k / 32));
     defer gpa.free(scales);
-    cuda.e2m3.packFromSioqRowMajor(codes, w.bytes, n, k);
-    cuda.e2m3.packScales(scales, s.bytes, n, k);
+    if (cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70) {
+        cuda.e2m3.packFromSioqQpn6(codes, w.bytes, n, k);
+        cuda.e2m3.packScalesQpn6(scales, s.bytes, n, k);
+    } else {
+        cuda.e2m3.packFromSioqRowMajor(codes, w.bytes, n, k);
+        cuda.e2m3.packScales(scales, s.bytes, n, k);
+    }
     var p = Projection.empty(driver);
     p.w = try cuda.DeviceBuffer.fromHost(driver, codes);
     errdefer p.w.free();
@@ -323,8 +332,13 @@ pub fn nvfp4(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
     defer gpa.free(words);
     const scales = try gpa.alloc(u8, npad * (k / 16));
     defer gpa.free(scales);
-    cuda.nvfp4.packWords(words, w.bytes, n, k);
-    cuda.nvfp4.packScales(scales, s.bytes, n, k);
+    if (cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70) {
+        cuda.nvfp4.packWordsQpn2(words, w.bytes, n, k);
+        cuda.nvfp4.packScalesQpn2(scales, s.bytes, n, k);
+    } else {
+        cuda.nvfp4.packWords(words, w.bytes, n, k);
+        cuda.nvfp4.packScales(scales, s.bytes, n, k);
+    }
     var p = Projection.empty(driver);
     p.w = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(words));
     errdefer p.w.free();

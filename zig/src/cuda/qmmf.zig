@@ -58,6 +58,7 @@ pub fn bucket(m: usize) u32 {
 pub const Weight = struct { mode: Mode, codes: u64, scales: u64, scale: f32 = 1.0, n: u32, k: u32, npad: u32, act: f32 = 0, sk: u32 = 0 };
 
 pub const Many = @import("qmmf_many.zig").Many;
+pub const Sm70Cublas = @import("qmmf_sm70_cublas.zig").Sm70Cublas;
 /// Whether matmulMany takes `parts` in one grouped launch rather than one matmulOut each.
 pub const manyEligible = @import("qmmf_many.zig").eligible;
 /// `w` with its K slices pinned to `sk`: 1, 2, 4 or 8, dividing its groups and leaving at least 8 a slice.
@@ -219,6 +220,7 @@ pub const Lane = struct {
     bf16_narrow48_wk4: ?Function = null, // BF16 N<=48 SK=4 fused narrow tail GEMM (sm_80+)
     bf16_narrow48_wk2: ?Function = null, // BF16 N<=48 SK=2 fused narrow tail GEMM (sm_80+)
     bf16_prompt_k64: ?Function = null, // BF16 64x128 BK=64 fused prompt tile GEMM (sm_80+)
+    sm70_cublas: ?*@import("qmmf_sm70_cublas.zig").Sm70Cublas = null, // Volta sm_70 FP16-staged cuBLASLt prefill (M >= 256)
     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
 
@@ -282,6 +284,9 @@ pub const Lane = struct {
             try pk.setAttribute(.preferred_shared_memory_carveout, 100);
             l.bf16_prompt_k64 = pk;
         }
+        if (capability_major == 7) {
+            l.sm70_cublas = @import("qmmf_sm70_cublas.zig").Sm70Cublas.tryInit(d, mod);
+        }
         try @import("qmmf_half.zig").apply(&l, d);
         try @import("qmmf_wide.zig").apply(&l, d);
         return l;
@@ -291,6 +296,10 @@ pub const Lane = struct {
     pub const loadPrompt = @import("qmmf_prompt.zig").loadPrompt;
 
     pub fn unload(l: *Lane) void {
+        if (l.sm70_cublas) |sc| {
+            sc.deinit();
+            l.sm70_cublas = null;
+        }
         l.mod.unload();
     }
 
@@ -318,6 +327,9 @@ pub const Lane = struct {
 
     /// matmul() writing y as `out` says: bf16, or fp32.
     pub fn matmulOut(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, part: u64) !void {
+        if (l.sm70_cublas) |sc| {
+            if (try sc.tryMatmul(s, x, ldx, m, w, y, out)) return;
+        }
         const p = planFor(m, w, l.clusters);
         if (p.reduce and part == 0) return error.MissingLanePart;
         try l.tile(s, x, ldx, m, w, y, out, part, p);
@@ -337,9 +349,20 @@ pub const Lane = struct {
         }
     }
 
+    /// Volta sm_70 native FP16-input matmul fast lane (falls back to BF16 `x` when `x_f16 == 0` or ineligible).
+    pub fn matmulOutF16(l: Lane, s: Stream, x: u64, x_f16: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, part: u64) !void {
+        if (x_f16 != 0) {
+            if (l.sm70_cublas) |sc| {
+                if (try sc.tryMatmulF16(s, x_f16, m, w, y, out)) return;
+            }
+        }
+        return l.matmulOut(s, x, ldx, m, w, y, out, part);
+    }
+
     /// Strided-column matmulOut(.bf16); false if non-reducing/prompt; reduce_cols uses pdl=false (stream-ordered).
     pub fn matmulCols(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, ldy: usize, part: u64) !bool {
         if (m == 0 or w.n == 0) return false;
+        if (l.sm70_cublas != null and (w.mode == .e2m3 or w.mode == .fp4)) return false;
         const p = planFor(m, w, l.clusters);
         if (!p.reduce or l.usesPrompt(m, w)) return false;
         const f = l.reduce_cols orelse return error.MissingReduceCols;
@@ -365,6 +388,10 @@ pub const Lane = struct {
 
     /// matmulOut(.f32) leaving K slices in `part` for a reducing consumer (returns sk); otherwise writes y, returns 1.
     pub fn matmulSlices(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, part: u64) !u32 {
+        if (l.sm70_cublas != null and (w.mode == .e2m3 or w.mode == .fp4)) {
+            try l.matmulOut(s, x, ldx, m, w, y, .f32, part);
+            return 1;
+        }
         const p = planFor(m, w, l.clusters);
         if (!p.reduce or w.scale != 1.0) {
             try l.matmulOut(s, x, ldx, m, w, y, .f32, part);
@@ -377,6 +404,10 @@ pub const Lane = struct {
 
     /// matmulSlices leaving K slices in `part` also for fused narrow weights so a consumer sums them in slice order.
     pub fn matmulSlicesSpread(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, part: u64) !u32 {
+        if (l.sm70_cublas != null and (w.mode == .e2m3 or w.mode == .fp4)) {
+            try l.matmulOut(s, x, ldx, m, w, y, .f32, part);
+            return 1;
+        }
         const p = planFor(m, w, l.clusters);
         if (!p.fused or w.scale != 1.0 or part == 0 or l.usesPrompt(m, w)) return l.matmulSlices(s, x, ldx, m, w, y, part);
         try l.tile(s, x, ldx, m, w, y, .f32, part, .{ .bm = 64, .sk = p.sk, .fused = false, .cluster = false, .reduce = true });

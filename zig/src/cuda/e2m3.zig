@@ -246,6 +246,157 @@ pub fn quantizeMxfp8ToTiles(
     _ = kg;
 }
 
+/// Volta sm_70 QPN6 layout: codes_lo [npad/32][K/32][32] uint4 followed by codes_hi [npad/32][K/32][32] uint2.
+/// Identical byte length (npad * K * 3 / 4) to packCodes; lane owns 1 col x 32 sequential K elements.
+pub fn packCodesQpn6(out: []u8, codes6: []const u8, n: usize, k: usize) void {
+    const npad = padded(n);
+    const nt = npad / 32;
+    const kg = k / 32;
+    std.debug.assert(k % 64 == 0 and out.len == npad * k * 3 / 4 and codes6.len == n * k);
+    const lo_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, out[0 .. npad * k / 2]));
+    const hi_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, out[npad * k / 2 .. npad * k * 3 / 4]));
+    for (0..nt) |tile| {
+        for (0..kg) |g| {
+            for (0..32) |lane| {
+                const qp = (lane >> 2) & 3;
+                const col = tile * 32 + qp * 8 + (lane & 3) + (if ((lane & 16) != 0) @as(usize, 4) else 0);
+                var c0: [16]u8 = @splat(0);
+                var c1: [16]u8 = @splat(0);
+                if (col < n) {
+                    const row_ptr = codes6[col * k + g * 32 ..];
+                    inline for (0..16) |i| c0[i] = row_ptr[i] & 0x3F;
+                    inline for (0..16) |i| c1[i] = row_ptr[16 + i] & 0x3F;
+                }
+                const w0 = pack16Codes(c0);
+                const w1 = pack16Codes(c1);
+                const idx = (tile * kg + g) * 32 + lane;
+                lo_u32[idx * 4 + 0] = w0[0];
+                lo_u32[idx * 4 + 1] = w0[1];
+                lo_u32[idx * 4 + 2] = w0[2];
+                lo_u32[idx * 4 + 3] = w1[0];
+                hi_u32[idx * 2 + 0] = w1[1];
+                hi_u32[idx * 2 + 1] = w1[2];
+            }
+        }
+    }
+}
+
+/// Pack SiOQ row-major packed E2M3 codes (3B / 4 weights) directly into Volta sm_70 QPN6 layout.
+pub fn packFromSioqQpn6(out: []u8, raw_sioq: []const u8, n: usize, k: usize) void {
+    const npad = padded(n);
+    const nt = npad / 32;
+    const kg = k / 32;
+    const row_bytes = (k / 4) * 3;
+    std.debug.assert(k % 64 == 0 and out.len == npad * k * 3 / 4 and raw_sioq.len == n * row_bytes);
+    const lo_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, out[0 .. npad * k / 2]));
+    const hi_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, out[npad * k / 2 .. npad * k * 3 / 4]));
+    for (0..nt) |tile| {
+        for (0..kg) |g| {
+            for (0..32) |lane| {
+                const qp = (lane >> 2) & 3;
+                const col = tile * 32 + qp * 8 + (lane & 3) + (if ((lane & 16) != 0) @as(usize, 4) else 0);
+                var c0: [16]u8 = @splat(0);
+                var c1: [16]u8 = @splat(0);
+                if (col < n) {
+                    const row_off = col * row_bytes + g * 24; // 32 weights = 24 bytes
+                    inline for (0..4) |grp4| {
+                        const bp = row_off + grp4 * 3;
+                        const b24: u32 = @as(u32, raw_sioq[bp]) | (@as(u32, raw_sioq[bp + 1]) << 8) | (@as(u32, raw_sioq[bp + 2]) << 16);
+                        c0[grp4 * 4 + 0] = @truncate(b24 & 0x3F);
+                        c0[grp4 * 4 + 1] = @truncate((b24 >> 6) & 0x3F);
+                        c0[grp4 * 4 + 2] = @truncate((b24 >> 12) & 0x3F);
+                        c0[grp4 * 4 + 3] = @truncate((b24 >> 18) & 0x3F);
+                    }
+                    inline for (0..4) |grp4| {
+                        const bp = row_off + 12 + grp4 * 3;
+                        const b24: u32 = @as(u32, raw_sioq[bp]) | (@as(u32, raw_sioq[bp + 1]) << 8) | (@as(u32, raw_sioq[bp + 2]) << 16);
+                        c1[grp4 * 4 + 0] = @truncate(b24 & 0x3F);
+                        c1[grp4 * 4 + 1] = @truncate((b24 >> 6) & 0x3F);
+                        c1[grp4 * 4 + 2] = @truncate((b24 >> 12) & 0x3F);
+                        c1[grp4 * 4 + 3] = @truncate((b24 >> 18) & 0x3F);
+                    }
+                }
+                const w0 = pack16Codes(c0);
+                const w1 = pack16Codes(c1);
+                const idx = (tile * kg + g) * 32 + lane;
+                lo_u32[idx * 4 + 0] = w0[0];
+                lo_u32[idx * 4 + 1] = w0[1];
+                lo_u32[idx * 4 + 2] = w0[2];
+                lo_u32[idx * 4 + 3] = w1[0];
+                hi_u32[idx * 2 + 0] = w1[1];
+                hi_u32[idx * 2 + 1] = w1[2];
+            }
+        }
+    }
+}
+
+/// Pack row-major UE8M0 scales [n, k/32] into Volta sm_70 QPN6 layout [npad/32][K/32][32] u8.
+pub fn packScalesQpn6(out: []u8, scales: []const u8, n: usize, k: usize) void {
+    const npad = padded(n);
+    const nt = npad / 32;
+    const kg = k / 32;
+    std.debug.assert(k % 64 == 0 and out.len == npad * kg and scales.len == n * kg);
+    for (0..nt) |tile| {
+        for (0..kg) |g| {
+            for (0..32) |lane| {
+                const qp = (lane >> 2) & 3;
+                const col = tile * 32 + qp * 8 + (lane & 3) + (if ((lane & 16) != 0) @as(usize, 4) else 0);
+                out[(tile * kg + g) * 32 + lane] = if (col < n) scales[col * kg + g] else 127;
+            }
+        }
+    }
+}
+
+/// Quantize MXFP8 directly to Volta sm_70 QPN6 E2M3 layout.
+pub fn quantizeMxfp8ToQpn6(
+    gpa: std.mem.Allocator,
+    out_codes: []u8,
+    out_scales: []u8,
+    mxfp8_codes: []const u8,
+    mxfp8_scales: []const u8,
+    n: usize,
+    k: usize,
+) !void {
+    const sg = k / group;
+    const tmp_codes = try gpa.alloc(u8, n * k);
+    defer gpa.free(tmp_codes);
+    const tmp_scales = try gpa.alloc(u8, n * sg);
+    defer gpa.free(tmp_scales);
+    const inv_max: f32 = 1.0 / 7.5;
+    for (0..n) |r| {
+        const c_src = mxfp8_codes[r * k ..][0..k];
+        const s_src = mxfp8_scales[r * sg ..][0..sg];
+        const c_dst = tmp_codes[r * k ..][0..k];
+        const s_dst = tmp_scales[r * sg ..][0..sg];
+        for (0..sg) |b| {
+            const sc_in = ue8m0f(s_src[b]);
+            var vals: [32]f32 = undefined;
+            var amax: f32 = 0.0;
+            for (0..32) |j| {
+                const v = e4m3_lut[c_src[b * 32 + j]] * sc_in;
+                vals[j] = v;
+                const av = @abs(v);
+                if (av > amax) amax = av;
+            }
+            if (amax == 0.0 or !std.math.isFinite(amax)) {
+                s_dst[b] = 0;
+                @memset(c_dst[b * 32 ..][0..32], 0);
+                continue;
+            }
+            const ratio = amax * inv_max;
+            const rbits: u32 = @bitCast(ratio);
+            var e_i32: i32 = @as(i32, @intCast((rbits >> 23) & 0xFF));
+            if ((rbits & 0x007F_FFFF) != 0) e_i32 += 1;
+            const e_clamped: u8 = @intCast(std.math.clamp(e_i32, 1, 254));
+            const inv_sc = ue8m0f(@intCast(254 - @as(i32, e_clamped)));
+            s_dst[b] = e_clamped;
+            for (0..32) |j| c_dst[b * 32 + j] = encodeE2m3(vals[j] * inv_sc);
+        }
+    }
+    packCodesQpn6(out_codes, tmp_codes, n, k);
+    packScalesQpn6(out_scales, tmp_scales, n, k);
+}
+
 pub fn weight(codes: u64, scales: u64, n: usize, k: usize) qmmf.Weight {
     return .{ .mode = .e2m3, .codes = codes, .scales = scales, .n = @intCast(n), .k = @intCast(k), .npad = @intCast(padded(n)) };
 }

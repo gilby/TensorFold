@@ -91,17 +91,25 @@ __device__ __forceinline__ __nv_bfloat16 nv4s_swiglu(__nv_bfloat16 g, __nv_bfloa
 __device__ __forceinline__ uint32_t nv4s_e2m3pair(uint32_t w) {
   const uint32_t x = (w & 0x3Fu) | ((w & 0xFC0u) << 10);
   const uint32_t t = ((x & 0x001F001Fu) << 4) | ((x & 0x00200020u) << 10);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  return tf_common::bf16x2_rebias_sm70(t, 0x1p126f);
+#else
   uint32_t r;
   asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7E807E80u), "r"(0x80008000u));
   return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t nv4s_fp8pair(uint32_t w) {
   const uint32_t x = (w & 0xFFu) | ((w & 0xFF00u) << 8);
   const uint32_t t = ((x & 0x007F007Fu) << 4) | ((x & 0x00800080u) << 8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  return tf_common::bf16x2_rebias_sm70(t, 0x1p120f);
+#else
   uint32_t r;
   asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7B807B80u), "r"(0x80008000u));
   return r;
+#endif
 }
 
 __device__ __forceinline__ float nv4s_e8m0f(uint8_t b) {
@@ -117,12 +125,140 @@ __device__ __forceinline__ void nv4s_rows(uint32_t (&a)[4], const __nv_bfloat16*
   a[3] = r1 < rows ? __ldg(reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(r1) * stride + c + 8u)) : 0u;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+template <int N, bool DO_HI>
+__device__ __forceinline__ void nv4s_chain_sm70(
+    float (&acc)[N][4], const uint64_t (&codes)[N], const uint64_t (&scales)[N],
+    uint32_t mode, const uint32_t (&c)[N], uint32_t kg, uint32_t g0, uint32_t ng,
+    const __nv_bfloat16* x, uint32_t stride, uint32_t rows, uint32_t m0, uint32_t lane) {
+  if (mode == 5u) {
+#pragma unroll 2
+    for (uint32_t g = g0; g < g0 + ng; ++g) {
+      uint3 wq[N];
+      uint32_t sv[N];
+#pragma unroll
+      for (int i = 0; i < N; ++i) {
+        const uint32_t nt = c[i] >> 3, jj = c[i] & 7u;
+        const size_t tile = static_cast<size_t>(nt) * kg + g;
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(codes[i]) + tile * 768u + jj * 96u;
+        wq[i] = make_uint3(__ldg(p32 + lane), __ldg(p32 + 32u + lane), __ldg(p32 + 64u + lane));
+        const uint32_t col = jj * 8u + 2u * (lane & 3u);
+        sv[i] = __ldg(reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(scales[i]) + tile * 128u + col * 2u));
+      }
+#pragma unroll
+      for (uint32_t kp = 0u; kp < 2u; ++kp) {
+        uint32_t a0[4], a1[4];
+        nv4s_rows(a0, x, stride, rows, m0, g * 64u + (kp * 2u) * 16u, lane);
+        nv4s_rows(a1, x, stride, rows, m0, g * 64u + (kp * 2u + 1u) * 16u, lane);
+        const qmm_frag::Sm70A pa0 = qmm_frag::sm70_prep_a<true, DO_HI>(a0[0], a0[1], a0[2], a0[3]);
+        const qmm_frag::Sm70A pa1 = qmm_frag::sm70_prep_a<true, DO_HI>(a1[0], a1[1], a1[2], a1[3]);
+        const uint32_t sh = kp * 8u;
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+          const uint32_t u0 = (kp == 0u) ? wq[i].x : ((wq[i].y >> 16) | (wq[i].z << 16));
+          const uint32_t u1 = (kp == 0u) ? ((wq[i].x >> 24) | (wq[i].y << 8)) : (wq[i].z >> 8);
+          const qmm_frag::Sm70B pb0 = qmm_frag::sm70_prep_b<false>(
+              tf_common::e2m3pair_h2_sm70(u0 & 0xFFFu), tf_common::e2m3pair_h2_sm70((u0 >> 12) & 0xFFFu));
+          const qmm_frag::Sm70B pb1 = qmm_frag::sm70_prep_b<false>(
+              tf_common::e2m3pair_h2_sm70(u1 & 0xFFFu), tf_common::e2m3pair_h2_sm70((u1 >> 12) & 0xFFFu));
+          float d[4];
+          qmm_frag::sm70_mma_pair_prepped<false, DO_HI>(d, pa0, pb0, pa1, pb1);
+          const float s0 = nv4s_e8m0f(static_cast<uint8_t>((sv[i] >> sh) & 0xFFu));
+          const float s1 = nv4s_e8m0f(static_cast<uint8_t>((sv[i] >> (16u + sh)) & 0xFFu));
+          acc[i][0] = __fmaf_rn(d[0], s0, acc[i][0]);
+          acc[i][1] = __fmaf_rn(d[1], s1, acc[i][1]);
+          if constexpr (DO_HI) {
+            acc[i][2] = __fmaf_rn(d[2], s0, acc[i][2]);
+            acc[i][3] = __fmaf_rn(d[3], s1, acc[i][3]);
+          }
+        }
+      }
+    }
+  } else if (mode == 2u) {
+#pragma unroll 2
+    for (uint32_t g = g0; g < g0 + ng; ++g) {
+      uint4 wq[N];
+      uint32_t sv[N];
+#pragma unroll
+      for (int i = 0; i < N; ++i) {
+        const uint32_t nt = c[i] >> 3, jj = c[i] & 7u;
+        const size_t tile = static_cast<size_t>(nt) * kg + g;
+        wq[i] = __ldg(reinterpret_cast<const uint4*>(codes[i]) + tile * 256u + jj * 32u + lane);
+        const uint32_t col = jj * 8u + 2u * (lane & 3u);
+        sv[i] = __ldg(reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(scales[i]) + tile * 128u + col * 2u));
+      }
+#pragma unroll
+      for (uint32_t kp = 0u; kp < 2u; ++kp) {
+        uint32_t a0[4], a1[4];
+        nv4s_rows(a0, x, stride, rows, m0, g * 64u + (kp * 2u) * 16u, lane);
+        nv4s_rows(a1, x, stride, rows, m0, g * 64u + (kp * 2u + 1u) * 16u, lane);
+        const qmm_frag::Sm70A pa0 = qmm_frag::sm70_prep_a<true, DO_HI>(a0[0], a0[1], a0[2], a0[3]);
+        const qmm_frag::Sm70A pa1 = qmm_frag::sm70_prep_a<true, DO_HI>(a1[0], a1[1], a1[2], a1[3]);
+        const uint32_t sh = kp * 8u;
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+          const uint32_t w0 = comp(wq[i], kp * 2u);
+          const uint32_t w1 = comp(wq[i], kp * 2u + 1u);
+          const qmm_frag::Sm70B pb0 = qmm_frag::sm70_prep_b<false>(
+              tf_common::fp8pair_h2_sm70(w0 & 0xFFFFu), tf_common::fp8pair_h2_sm70(w0 >> 16));
+          const qmm_frag::Sm70B pb1 = qmm_frag::sm70_prep_b<false>(
+              tf_common::fp8pair_h2_sm70(w1 & 0xFFFFu), tf_common::fp8pair_h2_sm70(w1 >> 16));
+          float d[4];
+          qmm_frag::sm70_mma_pair_prepped<false, DO_HI>(d, pa0, pb0, pa1, pb1);
+          const float s0 = nv4s_e8m0f(static_cast<uint8_t>((sv[i] >> sh) & 0xFFu));
+          const float s1 = nv4s_e8m0f(static_cast<uint8_t>((sv[i] >> (16u + sh)) & 0xFFu));
+          acc[i][0] = __fmaf_rn(d[0], s0, acc[i][0]);
+          acc[i][1] = __fmaf_rn(d[1], s1, acc[i][1]);
+          if constexpr (DO_HI) {
+            acc[i][2] = __fmaf_rn(d[2], s0, acc[i][2]);
+            acc[i][3] = __fmaf_rn(d[3], s1, acc[i][3]);
+          }
+        }
+      }
+    }
+  } else {
+#pragma unroll 2
+    for (uint32_t g = g0; g < g0 + ng; ++g) {
+      uint2 b[N][4];
+#pragma unroll
+      for (int i = 0; i < N; ++i) {
+        const uint2* t = reinterpret_cast<const uint2*>(codes[i]) +
+                         (static_cast<size_t>(c[i] >> 3) * kg + g) * 1024u + (c[i] & 7u) * 128u + lane;
+#pragma unroll
+        for (uint32_t kt = 0u; kt < 4u; ++kt) b[i][kt] = __ldg(t + kt * 32u);
+      }
+#pragma unroll
+      for (uint32_t kp = 0u; kp < 2u; ++kp) {
+        uint32_t a0[4], a1[4];
+        nv4s_rows(a0, x, stride, rows, m0, g * 64u + (kp * 2u) * 16u, lane);
+        nv4s_rows(a1, x, stride, rows, m0, g * 64u + (kp * 2u + 1u) * 16u, lane);
+        const qmm_frag::Sm70A pa0 = qmm_frag::sm70_prep_a<true, DO_HI>(a0[0], a0[1], a0[2], a0[3]);
+        const qmm_frag::Sm70A pa1 = qmm_frag::sm70_prep_a<true, DO_HI>(a1[0], a1[1], a1[2], a1[3]);
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+          const qmm_frag::Sm70B pb0 = qmm_frag::sm70_prep_b<true>(b[i][kp * 2u].x, b[i][kp * 2u].y);
+          const qmm_frag::Sm70B pb1 = qmm_frag::sm70_prep_b<true>(b[i][kp * 2u + 1u].x, b[i][kp * 2u + 1u].y);
+          qmm_frag::sm70_mma_pair_prepped<true, DO_HI>(acc[i], pa0, pb0, pa1, pb1);
+        }
+      }
+    }
+  }
+}
+#endif
+
 // One K slice, k64 groups [g0, g0 + ng), of N (codes, scales, n8 tile) pairs: op-for-op identical to qmmf_body.cuh.
 template <int N>
 __device__ __forceinline__ void nv4s_chain(float (&acc)[N][4], const uint64_t (&codes)[N], const uint64_t (&scales)[N],
                                            uint32_t mode, const uint32_t (&c)[N], uint32_t kg, uint32_t g0, uint32_t ng,
                                            const __nv_bfloat16* x, uint32_t stride, uint32_t rows, uint32_t m0,
                                            uint32_t lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  if (m0 + 8u < rows)
+    nv4s_chain_sm70<N, true>(acc, codes, scales, mode, c, kg, g0, ng, x, stride, rows, m0, lane);
+  else
+    nv4s_chain_sm70<N, false>(acc, codes, scales, mode, c, kg, g0, ng, x, stride, rows, m0, lane);
+  return;
+#endif
   if (mode == 5u) {
     // OCP FP6 E2M3: codes [N/64][KG][8][3][32] u32, scales [N/64][KG][64][2] u8 UE8M0
 #pragma unroll 2
@@ -339,7 +475,27 @@ extern "C" __global__ void __launch_bounds__(128)
       for (int m = 0; m < 2; ++m)
 #pragma unroll
         for (int j = 0; j < 2; ++j) acc[m][j][0] = acc[m][j][1] = acc[m][j][2] = acc[m][j][3] = 0.f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      const int rem = cnt - r0;
+      if (rem == 1) {
+        float racc[1][2][2] = {};
+        ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, false,
+                 [&](const Half<2>& st) { compute_half_sm70_small<2, 1>(racc, st, gq, t, jh); });
+        scatter_half_sm70_small<2, 1>(acc, racc, gq, t);
+      } else if (rem == 2) {
+        float racc[2][2][2] = {};
+        ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, false,
+                 [&](const Half<2>& st) { compute_half_sm70_small<2, 2>(racc, st, gq, t, jh); });
+        scatter_half_sm70_small<2, 2>(acc, racc, gq, t);
+      } else if (rem <= 8) {
+        ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, false,
+                 [&](const Half<2>& st) { compute_half<2, false>(acc, st, false, jh); });
+      } else {
+        ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, v1, [&](const Half<2>& st) { compute_half<2, true>(acc, st, v1, jh); });
+      }
+#else
       ring.run(KG, wi, lane, t, jh, blk, x0, x1, v0, v1, [&](const Half<2>& st) { compute_half<2>(acc, st, v1, jh); });
+#endif
 #pragma unroll
       for (int m = 0; m < 2; ++m) {
         const float g = __ldg(scale + e * 2 + m);

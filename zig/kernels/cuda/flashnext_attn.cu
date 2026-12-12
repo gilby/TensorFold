@@ -103,15 +103,23 @@ __device__ __forceinline__ uint32_t d_kv_fp4byte_to_bf16x2(uint32_t b) {
     // Pure bf16x2 FMA E2M1 -> BF16x2 unpack (bit-exact on all 256 byte values, zero LUT/LMEM).
     const uint32_t v = (b & 0xFu) | ((b & 0xF0u) << 12);
     const uint32_t t = ((v & 0x00070007u) << 6) | ((v & 0x00080008u) << 12);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return tf_common::bf16x2_mul_sm70(t, 0x7E807E80u);
+#else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7E807E80u), "r"(0x80008000u));
     return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t d_kv_mul_bf16x2(uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return tf_common::bf16x2_mul_sm70(a, b);
+#else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(a), "r"(b), "r"(0x80008000u));
     return r;
+#endif
 }
 
 __device__ __forceinline__ void d_kv_store_fp4_row(uint8_t* __restrict__ row_u8, float val, int d) {

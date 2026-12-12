@@ -14,8 +14,8 @@ const kept_state = @import("kept_state.zig");
 
 /// An attention call's rows at most: a prompt pass's attention runs in calls cut on this grid (loop_round.zig).
 pub const prompt_rows: usize = 2048;
-/// A prompt pass's rows: the row-wise kernels read each weight once for all of them (a drafter's taps keep 2048).
-pub const pass_rows: usize = 8192;
+/// A prompt pass's rows: 2048 keeps scratch compact (~2.5 GiB saved on 32 GiB GPUs so 48K–65K context fits!).
+pub const pass_rows: usize = 2048;
 pub const window_rows: usize = 16;
 /// A shared forward's rows at most: several streams' windows in one pass (loop_round.zig).
 pub const round_rows: usize = 128;
@@ -30,6 +30,8 @@ pub const Kernels = struct {
     tfq3: ?cuda.tfq3.Kernels = null,
     tfq5: ?cuda.tfq5.Kernels = null,
     draft: ?dspark.Kernels = null,
+    qmmf_mod: ?cuda.Module = null,
+    sm70_cublas: ?*cuda.qmmf.Sm70Cublas = null,
     pub fn load(ctx: *const cuda.Context) !Kernels {
         return loadWith(ctx, false, false, 0, 0, 0);
     }
@@ -62,6 +64,23 @@ pub const Kernels = struct {
             try tk.reserveMoe(256 * topk * expert_inter);
             tfq5 = tk;
         }
+        var qmmf_mod: ?cuda.Module = null;
+        var sm70_cublas: ?*cuda.qmmf.Sm70Cublas = null;
+        errdefer if (sm70_cublas) |sc| sc.deinit();
+        errdefer if (qmmf_mod) |*qm| qm.unload();
+        if (cuda.kernels.built_sm == 70) {
+            if (cuda.Module.load(d, cuda.kernels.qmmf)) |qm| {
+                if (cuda.qmmf.Sm70Cublas.tryInit(d, qm)) |sc| {
+                    qmmf_mod = qm;
+                    sm70_cublas = sc;
+                    glue.sm70_cublas = sc;
+                    lm.sm70_cublas = sc;
+                } else {
+                    var qm_drop = qm;
+                    qm_drop.unload();
+                }
+            } else |_| {}
+        }
         return .{
             .glue = glue,
             .attn = attn,
@@ -71,9 +90,13 @@ pub const Kernels = struct {
             .draws = try cuda.sample.Draws.resolve(sample_mod),
             .tfq3 = tfq3,
             .tfq5 = tfq5,
+            .qmmf_mod = qmmf_mod,
+            .sm70_cublas = sm70_cublas,
         };
     }
     pub fn deinit(k: *Kernels) void {
+        if (k.sm70_cublas) |sc| sc.deinit();
+        if (k.qmmf_mod) |*qm| qm.unload();
         if (k.tfq5) |*tk| tk.unload();
         if (k.tfq3) |*tk| tk.unload();
         k.sample_mod.unload();

@@ -49,13 +49,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// Neurons a pocket's activations take a row (fn_back's max_pocket).
         pub const pocket_stride: usize = 128;
         /// Prompt rows one fused attention launch takes (their selections staged att_rows at a time).
-        pub const fused_rows: usize = 1024;
+        pub const fused_rows: usize = 2048;
         /// Lanes one attention launch takes at once (fn_lanes MAX); the table of addresses.
         pub const attn_lanes: usize = 32;
         pub const lanes_ptrs: usize = (wt.layers_n / 4) * attn_lanes * 4 * 8;
         pub const lanes_bytes: usize = lanes_ptrs + (4 * attn_lanes + att_rows) * 4;
         /// Rows a pass holds at most unless asked for more.
-        pub const default_chunk: usize = 3072;
+        pub const default_chunk: usize = 4096;
         /// The most rows TF_FLASHNEXT_CHUNK may ask for (the largest measured pass; its scratch is about 13 GiB more).
         pub const max_chunk: usize = 16384;
         const ratio = wt.index_ratio;
@@ -263,6 +263,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             xs_act: u64 = 0,
             inj: u64 = 0,
             mixed: u64 = 0,
+            mixed_rot: u64 = 0,
             xsm: u64 = 0,
             proj: u64 = 0,
             part: u64 = 0,
@@ -391,7 +392,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 n += cap * 4 + (cap + 1) * 16;
                 n += cap * streams * 4 + cap * wide * 2 * 2 + cap * pss_n * 4 + cap * (low + 4) * 2 + hcPartBytes(cap, z.keep_rows);
                 n += cap * wide * 2 + (if (z.lane_reduce) 8 * cap * dims * 4 else 0);
-                n += cap * low * 2 + cap * (low / 32) * 4 + cap * streams * 2 + cap * dims * 2 + cap * (dims / 32) * 4;
+                n += cap * low * 2 + cap * (low / 32) * 4 + cap * streams * 2 + cap * dims * 2 * 2 + cap * (dims / 32) * 4;
                 n += cap * proj_row * 2 + partRows(cap) * dims * 4 + cap * gdn.value_dim * (2 + 4 + 4) + cap * (gdn.value_dim / 32) * 4;
                 n += cap * (2 * gdn.nk * gdn.dk + 2 * gdn.nv) * 4;
                 n += cap * q_heads * head_dim * 2 + cap * index_heads * index_dim * 2;
@@ -433,6 +434,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.xs_act = try s.add(gpa, d, cap * (low / 32) * 4);
                 s.inj = try s.add(gpa, d, cap * streams * 2);
                 s.mixed = try s.add(gpa, d, cap * dims * 2);
+                s.mixed_rot = try s.add(gpa, d, cap * dims * 2);
                 s.xsm = try s.add(gpa, d, cap * (dims / 32) * 4);
                 s.proj = try s.add(gpa, d, cap * proj_row * 2);
                 s.rank_input = try s.add(gpa, d, cap * out_k * 2);

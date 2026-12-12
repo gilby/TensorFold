@@ -133,8 +133,8 @@ pub fn weight(p: Projection, l: Layer, row0: i32, row_step: i32) Weight {
     };
 }
 
-/// Output columns a decode warp of tf_ink2moe_up owns (modelopt.cu kDecodeTiles n8 tiles); the prompt kernel owns 32.
-const decode_columns: usize = 8;
+/// Output columns a decode CTA/warp of tf_ink2moe_up owns (32/CTA on sm_70, 8/warp on sm_80+).
+const decode_columns: usize = if (cuda.kernels.built_sm == 70) 32 else 8;
 
 /// `up` (decode only): w is w13 in row order, gate rows to `out` and up rows to `up`.
 fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize, x: u64, x_stride: usize, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, up: u64, item_bound: usize) !void {
@@ -153,7 +153,7 @@ fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize,
     a.add(@as(i32, -1));
     if (!prompt) a.add(up);
     const bound = item_bound * nb;
-    const grid = if (prompt) (bound + 3) / 4 else @min((bound + 3) / 4, resident);
+    const grid = if (prompt) (bound + 3) / 4 else if (cuda.kernels.built_sm == 70) @min(bound, @max(resident, 320)) else @min((bound + 3) / 4, resident);
     if (grid == 0) return;
     try cuda.launch.launch(fn_, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
 }

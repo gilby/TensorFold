@@ -11,6 +11,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const Collective = @import("cuda_collective.zig").NS(S).Collective;
         const wt = @import("cuda_prompt_wt.zig").NS(S);
         const mtp = @import("cuda_mtp.zig").NS(S);
+        const dflash_verify = @import("cuda_dflash2_verify.zig").NS(S);
         const verify_rows = @import("cuda_rank_verify.zig").NS(S);
 
         pub const Identity = extern struct {
@@ -170,6 +171,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.benchmark_group = try @import("core").benchmark_group.cuda(s.gpa, io, ctx, &s.collective, stream);
                 const cap = try @import("cuda_collective.zig").NS(S).roceBytes((@import("sys").environment.Process{}).get("TF_ROCE_MAX_KB"));
                 try s.collective.openRoce(s.gpa, io, ctx.d, stream, cap);
+                try s.collective.openShm(s.gpa, ctx.d, stream, s.engine.batch_k.native_lane.mod, s.engine.batch_k.pdl);
             }
 
             pub fn command(s: *Session, input: wire.Header, payload: []const u8) !wire.Header {
@@ -256,7 +258,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try s.ack(h);
             }
 
+            /// Both ranks verify in lockstep while rank 0 captures DFlash2 taps locally (zero extra wire bytes).
+            pub fn verifyWithTaps(s: *Session, comptime Tri: type, tri: Tri, q: *prompt.Seq, d: *mtp.Draft, taps: prompt.batch.Taps, ids: []const u32) !void {
+                if (!s.drafting or ids.len == 0 or ids.len > mtp.max_rows or q.fed + ids.len > q.cap) return error.UnsupportedRankOperation;
+                try tokenIds(ids);
+                const h = try s.command(.{ .kind = .verify, .object = q.rank_id, .bytes = @intCast(ids.len * 4) }, std.mem.sliceAsBytes(ids));
+                errdefer s.poison();
+                try dflash_verify.verify(Tri, tri, s.engine, s.engine.stream.*, q, d, taps, ids);
+                try s.ack(h);
+            }
+
             pub const verifyMany = verify_rows.send;
+            pub const verifyManyWithTaps = verify_rows.sendWithTaps;
 
             pub fn keep(s: *Session, comptime Tri: type, tri: Tri, q: *prompt.Seq, d: *mtp.Draft, count: usize) !void {
                 if (!s.drafting or count == 0 or count > d.rows) return error.CannotRewind;
@@ -264,7 +277,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer s.poison();
                 const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
                 try ops.rollback(q, d, count);
-                try s.collective.finish(s.engine.stream.*);
+                if (d.log == null) {
+                    try s.collective.finish(s.engine.stream.*);
+                } else if (s.collective.roce) |g| {
+                    try g.check();
+                }
                 try s.ack(h);
             }
 
@@ -386,7 +403,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         const d = s.windows.getPtr(h.object) orelse return error.CannotRewind;
                         const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
                         try ops.rollback(q, d, @intCast(h.arg));
-                        try s.collective.finish(s.engine.stream.*);
+                        if (d.log == null) {
+                            try s.collective.finish(s.engine.stream.*);
+                        } else if (s.collective.roce) |g| {
+                            try g.check();
+                        }
                     },
                     .drop_seq => {
                         s.engine.round_graph.clear();

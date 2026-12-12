@@ -130,6 +130,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             up: []u32,
             down: []u32,
             width: usize,
+            full_width: usize = 0,
+            cut_from: usize = 0,
             dims: usize,
             lo: usize,
             hi: usize,
@@ -145,24 +147,70 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const count = w.views.len / 3;
                 const up_words = w.up.len / count;
                 const down_words = w.down.len / count;
-                const each = @max(w.width * (w.dims / 16), w.dims * (w.width / 16));
+                const fw = if (w.full_width != 0) w.full_width else w.width;
+                const each = @max(fw * (w.dims / 16), w.dims * (fw / 16));
                 const bufs = try std.heap.page_allocator.alloc(u8, 3 * each);
                 defer std.heap.page_allocator.free(bufs);
+                const sharded = w.width < fw;
+                var empty_u8: [0]u8 = .{};
+                const down_cut_codes: []u8 = if (sharded) try std.heap.page_allocator.alloc(u8, w.dims * (w.width / 2)) else &empty_u8;
+                defer if (sharded) std.heap.page_allocator.free(down_cut_codes);
+                const down_cut_scales: []u8 = if (sharded) try std.heap.page_allocator.alloc(u8, w.dims * (w.width / 16)) else &empty_u8;
+                defer if (sharded) std.heap.page_allocator.free(down_cut_scales);
                 for (w.lo..w.hi) |i| {
                     const g = w.views[3 * i];
                     const u = w.views[3 * i + 1];
                     const o = w.views[3 * i + 2];
-                    const gs = try scalesOf(g, w.width, w.dims, bufs[0..each]);
-                    const us = try scalesOf(u, w.width, w.dims, bufs[each..][0..each]);
-                    const os = try scalesOf(o, w.dims, w.width, bufs[2 * each ..][0..each]);
-                    ex.packGateUp(w.up[i * up_words ..][0..up_words], .{ g.codes, gs }, .{ u.codes, us }, w.width, w.dims);
-                    ex.packOne(w.down[i * down_words ..][0..down_words], o.codes, os, w.dims, w.width);
+                    const gs = try scalesOf(g, fw, w.dims, bufs[0..each]);
+                    const us = try scalesOf(u, fw, w.dims, bufs[each..][0..each]);
+                    const os = try scalesOf(o, w.dims, fw, bufs[2 * each ..][0..each]);
+                    const use_qpn2 = cuda.kernels.built_sm != null and cuda.kernels.built_sm.? == 70;
+                    if (!sharded) {
+                        if (use_qpn2) {
+                            ex.packGateUpQpn2(w.up[i * up_words ..][0..up_words], .{ g.codes, gs }, .{ u.codes, us }, w.width, w.dims);
+                            ex.packOneQpn2(w.down[i * down_words ..][0..down_words], o.codes, os, w.dims, w.width);
+                        } else {
+                            ex.packGateUp(w.up[i * up_words ..][0..up_words], .{ g.codes, gs }, .{ u.codes, us }, w.width, w.dims);
+                            ex.packOne(w.down[i * down_words ..][0..down_words], o.codes, os, w.dims, w.width);
+                        }
+                    } else {
+                        const row_c = w.dims / 2;
+                        const row_s = w.dims / 16;
+                        const gc = g.codes[w.cut_from * row_c ..][0 .. w.width * row_c];
+                        const gsc = gs[w.cut_from * row_s ..][0 .. w.width * row_s];
+                        const uc = u.codes[w.cut_from * row_c ..][0 .. w.width * row_c];
+                        const usc = us[w.cut_from * row_s ..][0 .. w.width * row_s];
+                        if (use_qpn2) {
+                            ex.packGateUpQpn2(w.up[i * up_words ..][0..up_words], .{ gc, gsc }, .{ uc, usc }, w.width, w.dims);
+                        } else {
+                            ex.packGateUp(w.up[i * up_words ..][0..up_words], .{ gc, gsc }, .{ uc, usc }, w.width, w.dims);
+                        }
+                        const full_c = fw / 2;
+                        const cut_c = w.width / 2;
+                        const off_c = w.cut_from / 2;
+                        const full_s = fw / 16;
+                        const cut_s = w.width / 16;
+                        const off_s = w.cut_from / 16;
+                        for (0..w.dims) |r| {
+                            @memcpy(down_cut_codes[r * cut_c ..][0..cut_c], o.codes[r * full_c + off_c ..][0..cut_c]);
+                            @memcpy(down_cut_scales[r * cut_s ..][0..cut_s], os[r * full_s + off_s ..][0..cut_s]);
+                        }
+                        if (use_qpn2) {
+                            ex.packOneQpn2(w.down[i * down_words ..][0..down_words], down_cut_codes, down_cut_scales, w.dims, w.width);
+                        } else {
+                            ex.packOne(w.down[i * down_words ..][0..down_words], down_cut_codes, down_cut_scales, w.dims, w.width);
+                        }
+                    }
                 }
             }
         };
 
         /// Every expert's gate / up and down words, split over `n` threads.
         pub fn pack(views: []const View, up: []u32, down: []u32, width: usize, dims: usize, n: usize) !void {
+            return packCut(views, up, down, width, width, 0, dims, n);
+        }
+
+        pub fn packCut(views: []const View, up: []u32, down: []u32, width: usize, full_width: usize, cut_from: usize, dims: usize, n: usize) !void {
             const count = views.len / 3;
             if (count == 0 or views.len != 3 * count or up.len % count != 0 or down.len % count != 0) return error.UnexpectedTensor;
             const t_n = @max(1, @min(n, max_threads, count));
@@ -170,7 +218,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var works: [max_threads]Work = undefined;
             var handles: [max_threads]?std.Thread = @splat(null);
             for (0..t_n) |t| {
-                works[t] = .{ .views = views, .up = up, .down = down, .width = width, .dims = dims, .lo = @min(count, t * per), .hi = @min(count, (t + 1) * per) };
+                works[t] = .{ .views = views, .up = up, .down = down, .width = width, .full_width = full_width, .cut_from = cut_from, .dims = dims, .lo = @min(count, t * per), .hi = @min(count, (t + 1) * per) };
                 handles[t] = std.Thread.spawn(.{}, Work.run, .{&works[t]}) catch blk: {
                     works[t].run();
                     break :blk null;
@@ -182,19 +230,38 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
         /// A layer's planes borrowed with pages read ahead, packed on `n` threads.
         pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, count: usize, n: usize) !experts.Owned {
-            return loadChunked(a, d, store, prefix, dims, width, count, n, staging_bytes);
+            return loadRangeChunked(a, d, store, prefix, dims, width, 0, count, n, staging_bytes);
+        }
+
+        pub fn loadRange(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, first: usize, count: usize, n: usize) !experts.Owned {
+            return loadRangeChunked(a, d, store, prefix, dims, width, first, count, n, staging_bytes);
+        }
+
+        pub fn loadCutRange(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, full_width: usize, cut_from: usize, width: usize, first: usize, count: usize, n: usize) !experts.Owned {
+            if (comptime @hasDecl(std.meta.Child(@TypeOf(store)), "sources")) {
+                if (core.direct_gather.enabled()) return loadModeCutRange(a, d, store, prefix, dims, full_width, cut_from, width, first, count, n, staging_bytes, true);
+            }
+            return loadModeCutRange(a, d, store, prefix, dims, full_width, cut_from, width, first, count, n, staging_bytes, false);
         }
 
         pub fn loadChunked(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, count: usize, n: usize, stage_cap: usize) !experts.Owned {
+            return loadRangeChunked(a, d, store, prefix, dims, width, 0, count, n, stage_cap);
+        }
+
+        pub fn loadRangeChunked(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, first: usize, count: usize, n: usize, stage_cap: usize) !experts.Owned {
             // a store that names its mapped shards reads them past the page cache
             if (comptime @hasDecl(std.meta.Child(@TypeOf(store)), "sources")) {
-                if (core.direct_gather.enabled()) return loadMode(a, d, store, prefix, dims, width, count, n, stage_cap, true);
+                if (core.direct_gather.enabled()) return loadModeCutRange(a, d, store, prefix, dims, width, 0, width, first, count, n, stage_cap, true);
             }
-            return loadMode(a, d, store, prefix, dims, width, count, n, stage_cap, false);
+            return loadModeCutRange(a, d, store, prefix, dims, width, 0, width, first, count, n, stage_cap, false);
         }
 
         /// loadChunked with its planes read through the mapping (`direct` false) or gathered past the page cache.
         pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, count: usize, n: usize, stage_cap: usize, comptime direct: bool) !experts.Owned {
+            return loadModeCutRange(a, d, store, prefix, dims, width, 0, width, 0, count, n, stage_cap, direct);
+        }
+
+        pub fn loadModeCutRange(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, full_width: usize, cut_from: usize, width: usize, first: usize, count: usize, n: usize, stage_cap: usize, comptime direct: bool) !experts.Owned {
             const up_bytes = try experts.packedBytes(width, dims, 2);
             const down_bytes = try experts.packedBytes(dims, width, 1);
             const up_total = std.math.mul(usize, count, up_bytes) catch return error.UnexpectedTensor;
@@ -206,9 +273,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             defer store.release();
             var buf: [512]u8 = undefined;
             for (0..count) |i| {
-                views[3 * i] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_proj", .{ prefix, i }), width, dims, direct);
-                views[3 * i + 1] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.up_proj", .{ prefix, i }), width, dims, direct);
-                views[3 * i + 2] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down_proj", .{ prefix, i }), dims, width, direct);
+                const e = first + i;
+                views[3 * i] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_proj", .{ prefix, e }), full_width, dims, direct);
+                views[3 * i + 1] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.up_proj", .{ prefix, e }), full_width, dims, direct);
+                views[3 * i + 2] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down_proj", .{ prefix, e }), dims, full_width, direct);
             }
             // two arenas: chunk k packs from one while chunk k + 1 is gathered into the other
             var pair = core.direct_gather.Pair.init(a, direct_readers);
@@ -255,7 +323,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
                 const up_words = std.mem.bytesAsSlice(u32, stage[0 .. m * up_bytes]);
                 const down_words: []u32 = @alignCast(std.mem.bytesAsSlice(u32, stage[m * up_bytes ..][0 .. m * down_bytes]));
-                try pack(views[3 * lo ..][0 .. 3 * m], up_words, down_words, width, dims, n);
+                try packCut(views[3 * lo ..][0 .. 3 * m], up_words, down_words, width, full_width, cut_from, dims, n);
                 mark(store, false, k);
                 // synchronous from pinned memory, as cuda_pocket.zig's staged
                 try d.check(d.api.cuMemcpyHtoD_v2(try up.at(lo * up_bytes), stage.ptr, m * up_bytes), "cuMemcpyHtoD pinned experts");
@@ -276,7 +344,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             var us = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(up_globals));
             errdefer us.free();
             const ds = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(down_globals));
-            return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = count };
+            return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = count, .first = first };
         }
 
         test "Flash Next expert loader: TF_FLASHNEXT_LOAD_THREADS takes 1 to 32 and refuses the rest" {

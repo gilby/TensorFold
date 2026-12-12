@@ -36,7 +36,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const chunk = try @import("cuda_chunk.zig").NS(S).soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
             _ = try @import("cuda_modelopt_threads.zig").NS(S).configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
             if (use_dflash and !flashnext_geom.isQwen4Moe(S)) return error.UnsupportedDFlash2Target;
-            if (use_dflash and o.tp != 1) return error.FlashNextDrafterRanksUnsupported;
+            if (use_dflash and o.tp != 1 and o.tp != 2) return error.FlashNextDrafterRanksUnsupported;
             if (use_dflash and o.slide) return error.FlashNextDrafterSlideUnsupported;
             if (use_dflash and captured != null) return error.FlashNextDrafterCapturedUnsupported;
             if (use_dflash and o.loop_adapter != null) return error.FlashNextDrafterLoopUnsupported;
@@ -46,7 +46,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const mode = checked.mode;
             const served = mode == .modelopt or mode == .exl3 or mode == .tfq3;
             if (flashnext_geom.isQwen4Moe(S) and !flashnext_geom.qwen4MoeServes(served, o.tp, o.slide, captured != null)) {
-                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4, EXL3 or TFQ on one GPU with our own glue", .{});
+                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4, EXL3 or TFQ on one or two GPUs with our own glue", .{});
                 return error.FlashNextQwen4MoeScope;
             }
             if (captured != null and !@import("cuda_widths.zig").NS(S).capturedServes(checked.widths)) {
@@ -55,8 +55,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
             if (o.tp != 1 and mode != .modelopt and mode != .tfq3 and mode != .exl3) return error.FlashNextRanksNeedModelopt;
             if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
-            // decode graph captures each layer collective; dense split adds its own until qualified later
-            if (@import("cuda_round_graph.zig").NS(S).enabled() and try @import("cuda_dense_split.zig").NS(S).appliesDir(gpa, io, dir, o.tp)) return error.DecodeGraphWithDenseSplit;
+            // decode graph captures each layer collective; dense split adds its own until qualified later (sm_70 uses GPU-epoch SHM AR)
+            if (cuda.kernels.built_sm != 70 and @import("cuda_round_graph.zig").NS(S).enabled() and try @import("cuda_dense_split.zig").NS(S).appliesDir(gpa, io, dir, o.tp)) return error.DecodeGraphWithDenseSplit;
             if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
             if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
             // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
@@ -98,7 +98,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             };
             own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank, !o.slide);
             errdefer own.engine.deinit();
-            own.engine.chunk = chunk;
+            own.engine.chunk = if (cuda.kernels.built_sm == 70) @min(chunk, 4096) else chunk;
             if (own.ranks) |r| {
                 r.engine = own.engine;
                 own.engine.collective = &r.collective;
@@ -118,9 +118,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             // --loop-adapter: device overlay, refused beside unsupported modes; each stream owns its caches
             if (o.loop_adapter) |path| own.engine.loop = try @import("cuda_loop.zig").NS(S).attach(own.engine, path, o.loop_passes, .{ .drafts = o.drafts, .tp = o.tp, .slide = o.slide, .paging = page_tokens > 0, .decode_graph = @import("cuda_round_graph.zig").NS(S).enabled(), .pockets = own.engine.pockets.mask() != 0 }, o.loop_cd_omega, o.loop_cd_ref_first);
             if (own.engine.loop != null) own.parts.on = false;
-            // external --drafter (DFlash2) or embedded MTP head unless --no-drafts
+            // external --drafter (DFlash2, loaded on rank 0 only at TP=2) or embedded MTP head unless --no-drafts
             if (use_dflash) {
-                own.dflash = try dflash2.Drafter.initWithBits(gpa, io, driver, own.engine, o.drafter.?, o.drafter_bits);
+                if (o.tp == 1 or o.rank == 0) {
+                    own.dflash = try dflash2.Drafter.initWithBits(gpa, io, driver, own.engine, o.drafter.?, o.drafter_bits);
+                }
             } else if (o.drafts and (o.tp == 1 or o.rank == 0)) {
                 own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
                 const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);
@@ -186,7 +188,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             // weights are in: warm n-gram table into page cache so the first prompt finds rows in RAM
             own.engine.ngram.warm();
             if (own.dflash) |df| {
-                if (o.context >= 256) try df.warm(@TypeOf(own.tri()), own.tri(), own.engine, own.stream);
+                if (o.context >= 256 and own.ranks == null) {
+                    try df.warm(@TypeOf(own.tri()), own.tri(), own.engine, own.stream);
+                } else if (o.context >= 256 and own.ranks != null) {
+                    try df.warmTp2Fallback(own.engine, own.stream);
+                }
             }
             // carveout planes: excluded from first window unless another cache holds them (slide, page tests)
             var carved_bytes: u64 = 0;
@@ -210,7 +216,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .vision = own.vision,
                 .backend = own.backend(),
                 .facts = facts,
-                .rows = if (own.dflash != null) @intCast(@min(mtp.window(), own.engine.chunk)) else if (own.head != null) @intCast(mtp.window()) else 2,
+                .rows = if (own.dflash != null) @intCast(@min(@max(mtp.window(), 8), own.engine.chunk)) else if (own.head != null) @intCast(mtp.window()) else 2,
                 .prompt_rows = @intCast(own.engine.chunk),
                 .stream_bytes = if (share) own.kv.layout.?.fixed_bytes else stream_bytes, // shared: its own lane's
                 .carved_bytes = carved_bytes,

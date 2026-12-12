@@ -368,17 +368,65 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return uploadMicro(a, d, value);
             }
             if (first.dtype == .u8) {
-                const first_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, names[0] });
-                if (try isE2m3(store, first_prefix, first)) {
+                if (names.len > 6) return error.UnexpectedTensor;
+                var part_e2m3: [6]bool = @splat(false);
+                var any_e2m3 = false;
+                var all_e2m3 = true;
+                for (names, 0..) |name, i| {
+                    const part_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name });
+                    const pt = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
+                    const e2 = try isE2m3(store, part_prefix, pt);
+                    part_e2m3[i] = e2;
+                    if (e2) any_e2m3 = true else all_e2m3 = false;
+                }
+                if (all_e2m3) {
                     var value = try readStitchedE2m3(a, store, prefix, names);
                     defer value.deinit(a);
                     if (value.n != n or value.k != k) return error.UnexpectedTensor;
                     return uploadE2m3(a, d, value);
                 }
-                var parts = try readNvfp4Parts(a, store, prefix, names);
-                defer parts.deinit(a);
-                if (parts.n != n or parts.k != k) return error.UnexpectedTensor;
-                return uploadNvfp4Parts(a, d, parts, null);
+                if (!any_e2m3) {
+                    var parts = try readNvfp4Parts(a, store, prefix, names);
+                    defer parts.deinit(a);
+                    if (parts.n != n or parts.k != k) return error.UnexpectedTensor;
+                    return uploadNvfp4Parts(a, d, parts, null);
+                }
+                // Mixed E2M3 + NVFP4 stitched parts (e.g. GDN in_proj_{qkv,z} NVFP4 + in_proj_{b,a} E2M3):
+                // contiguous E2M3 parts merge into one part; NVFP4 parts preserve their own weight_scale_2.
+                var p = wt.Q4.empty(d);
+                p.n = n;
+                p.k = k;
+                p.native = .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 0, .k = @intCast(k), .npad = 0 };
+                errdefer p.free();
+                var idx: usize = 0;
+                var total_n: usize = 0;
+                while (idx < names.len) {
+                    if (p.parts_len >= p.parts.len) return error.UnexpectedTensor;
+                    if (part_e2m3[idx]) {
+                        var end = idx + 1;
+                        while (end < names.len and part_e2m3[end]) : (end += 1) {}
+                        var v = try readStitchedE2m3(a, store, prefix, names[idx..end]);
+                        defer v.deinit(a);
+                        if (v.k != k) return error.UnexpectedTensor;
+                        const sub = try uploadE2m3(a, d, v);
+                        p.parts[p.parts_len] = .{ .w = sub.w, .s = sub.s, .weight = sub.native.? };
+                        p.parts_len += 1;
+                        total_n += v.n;
+                        idx = end;
+                    } else {
+                        const part_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, names[idx] });
+                        var v = try readNvfp4(a, store, part_prefix);
+                        defer v.deinit(a);
+                        if (v.k != k) return error.UnexpectedTensor;
+                        const sub = try uploadNvfp4(a, d, v);
+                        p.parts[p.parts_len] = .{ .w = sub.w, .s = sub.s, .weight = sub.native.? };
+                        p.parts_len += 1;
+                        total_n += v.n;
+                        idx += 1;
+                    }
+                }
+                if (total_n != n) return error.UnexpectedTensor;
+                return p;
             }
             if (first.dtype == .bf16) {
                 const bytes = try a.alloc(u8, try std.math.mul(usize, try std.math.mul(usize, n, k), 2));
@@ -659,17 +707,65 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     return p;
                 },
                 .u8 => {
-                    const first_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, parts[0] });
-                    if (try isE2m3(store, first_prefix, first)) {
+                    if (parts.len > 6) return error.UnexpectedTensor;
+                    var part_e2m3: [6]bool = @splat(false);
+                    var any_e2m3 = false;
+                    var all_e2m3 = true;
+                    for (parts, 0..) |name, i| {
+                        const part_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name });
+                        const pt = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
+                        const e2 = try isE2m3(store, part_prefix, pt);
+                        part_e2m3[i] = e2;
+                        if (e2) any_e2m3 = true else all_e2m3 = false;
+                    }
+                    if (all_e2m3) {
                         var v = try stitchCutE2m3(a, store, prefix, parts, ranges, n, k);
                         defer v.deinit(a);
                         var p = try uploadE2m3(a, d, v);
                         p.native.?.sk = view.sk;
                         return p;
                     }
-                    var sliced = try cutNvfp4Parts(a, store, prefix, parts, ranges, n, k);
-                    defer sliced.deinit(a);
-                    return uploadNvfp4Parts(a, d, sliced, view.sk);
+                    if (!any_e2m3) {
+                        var sliced = try cutNvfp4Parts(a, store, prefix, parts, ranges, n, k);
+                        defer sliced.deinit(a);
+                        return uploadNvfp4Parts(a, d, sliced, view.sk);
+                    }
+                    var p = wt.Q4.empty(d);
+                    p.n = n;
+                    p.k = k;
+                    p.native = .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 0, .k = @intCast(k), .npad = 0 };
+                    errdefer p.free();
+                    var idx: usize = 0;
+                    var total_n: usize = 0;
+                    while (idx < parts.len) {
+                        if (p.parts_len >= p.parts.len) return error.UnexpectedTensor;
+                        if (part_e2m3[idx]) {
+                            var end = idx + 1;
+                            var run_n: usize = ranges[idx].rows();
+                            while (end < parts.len and part_e2m3[end]) : (end += 1) run_n += ranges[end].rows();
+                            var v = try stitchCutE2m3(a, store, prefix, parts[idx..end], ranges[idx..end], run_n, k);
+                            defer v.deinit(a);
+                            const sub = try uploadE2m3(a, d, v);
+                            var w = sub.native.?;
+                            w.sk = cuda.qmmf.splitK(run_n, k);
+                            p.parts[p.parts_len] = .{ .w = sub.w, .s = sub.s, .weight = w };
+                            p.parts_len += 1;
+                            total_n += run_n;
+                            idx = end;
+                        } else {
+                            var sliced = try cutNvfp4Parts(a, store, prefix, parts[idx .. idx + 1], ranges[idx .. idx + 1], ranges[idx].rows(), k);
+                            defer sliced.deinit(a);
+                            const sub = try uploadNvfp4(a, d, sliced.items[0].value);
+                            var w = sub.native.?;
+                            w.sk = cuda.qmmf.splitK(sliced.items[0].whole_n, k);
+                            p.parts[p.parts_len] = .{ .w = sub.w, .s = sub.s, .weight = w };
+                            p.parts_len += 1;
+                            total_n += sliced.items[0].value.n;
+                            idx += 1;
+                        }
+                    }
+                    if (total_n != n) return error.UnexpectedTensor;
+                    return p;
                 },
                 else => return error.UnsupportedQuantization,
             }

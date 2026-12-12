@@ -20,18 +20,26 @@ constexpr int GS = 64;
 __device__ __forceinline__ uint32_t fp8pair(uint32_t w) {
     const uint32_t x = (w & 0xFFu) | ((w & 0xFF00u) << 8);
     const uint32_t t = ((x & 0x007F007Fu) << 4) | ((x & 0x00800080u) << 8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return tf_common::bf16x2_rebias_sm70(t, 0x1p120f);
+#else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7B807B80u), "r"(0x80008000u));
     return r;
+#endif
 }
 
 // Exact OCP FP6 E2M3 pair (two 6-bit codes in bits [5:0] and [11:6]) -> exact bf16x2 via fma.rn.bf16x2 (* 2^126).
 __device__ __forceinline__ uint32_t e2m3pair(uint32_t w) {
     const uint32_t x = (w & 0x3Fu) | ((w & 0xFC0u) << 10);
     const uint32_t t = ((x & 0x001F001Fu) << 4) | ((x & 0x00200020u) << 10);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return tf_common::bf16x2_rebias_sm70(t, 0x1p126f);
+#else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(t), "r"(0x7E807E80u), "r"(0x80008000u));
     return r;
+#endif
 }
 
 // UE8M0 has no zero encoding: byte 0 is 2^-127, byte 255 is NaN.
@@ -520,3 +528,5 @@ extern "C" __global__ void tf_qmmf_native_fp4_check(unsigned long long* __restri
 #endif
 
 #include "qmmf_bf16_tails.cuh"
+#include "qmmf_sm70_dequant.cuh"
+#include "sm70_fast.cuh"

@@ -39,13 +39,16 @@ typedef struct {
 } flint_config_t;
 
 typedef struct {
-    uint32_t tier;       /* SIOQ_TIER_NATIVE_NVFP4 (5), E2M3 (20), Q4_G64 (21), Q6_G64 (22), BF16 (0) */
+    uint32_t tier;       /* SIOQ_TIER_NVFP4 (5), HI8 (17), FP6_E2M3 (20), Q4_G64 (21), Q6_G64 (22), HI6 (23), HI4 (24), BF16 (0) */
+    uint32_t scale_mode; /* SIOQ_SCALE_HI_ROW_F16 (11), HI_G128_F16 (12), HI4_G128_U4 (13), HI4_ROW_U4 (15), ... */
+    uint32_t rotation;   /* SIOQ_ROT_NONE (0), SIOQ_ROT_H128 (1), SIOQ_ROT_HWIDE (2) */
     uint32_t rows;       /* N (or num_experts * N) */
     uint32_t cols;       /* K */
     uint32_t num_experts;
+    uint8_t  tensor_flags; /* SIOQ_TFLAG_{CLASS_B_A16_DECODE,MSE_CLIPPED,SHARED_MOE_SEED} */
     const void *data;    /* device ptr */
     const void *scales;  /* device ptr */
-    const void *aux;     /* device ptr (float[] tensor_scale(s) for NVFP4) */
+    const void *aux;     /* device ptr (float[] tensor_scale(s) for NVFP4, or hi_super_f16 for HI4) */
     float scale2_host[3];/* cached host copy of 1..3 slice scales for dense stacked NVFP4 */
     uint32_t slice_ends[3]; /* row end boundaries for multi-slice dense stacked NVFP4 */
     uint32_t num_slices;
@@ -93,6 +96,12 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
                                     uint32_t max_context,
                                     uint32_t max_seats,
                                     int use_graphs);
+flint_engine_t *flint_engine_create_tp(const char *sioq_dir,
+                                       const char *dflash_dir, /* NULL to disable */
+                                       uint32_t max_context,
+                                       uint32_t max_seats,
+                                       int use_graphs,
+                                       uint32_t tp_size);
 void flint_engine_destroy(flint_engine_t *eng);
 void flint_engine_reset_seat(flint_engine_t *eng, uint32_t seat);
 int  flint_engine_prefill(flint_engine_t *eng, uint32_t seat,

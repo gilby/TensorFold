@@ -38,10 +38,13 @@ class FlintStats(ctypes.Structure):
 class FlintRuntime:
     def __init__(self, lib_path: str, model_dir: str, dflash_dir: Optional[str],
                  max_ctx: int = 32768, max_seats: int = 4, use_graphs: int = 1,
-                 kv_cache_dir: Optional[str] = None):
+                 kv_cache_dir: Optional[str] = None, tp_size: int = 1):
         self.lib = ctypes.CDLL(lib_path)
         self.lib.flint_engine_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
         self.lib.flint_engine_create.restype = ctypes.c_void_p
+        if hasattr(self.lib, "flint_engine_create_tp"):
+            self.lib.flint_engine_create_tp.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            self.lib.flint_engine_create_tp.restype = ctypes.c_void_p
         self.lib.flint_engine_destroy.argtypes = [ctypes.c_void_p]
         self.lib.flint_engine_get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(FlintStats)]
         if hasattr(self.lib, "flint_engine_set_verify_m"):
@@ -67,12 +70,22 @@ class FlintRuntime:
 
         self.tok = Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json"))
         self.use_dflash = bool(dflash_dir)
+        self.tp_size = int(tp_size)
         self.kv_cache_dir = kv_cache_dir or os.environ.get("FLINT_KV_CACHE_DIR") or None
-        self.eng = self.lib.flint_engine_create(
-            model_dir.encode("utf-8"),
-            dflash_dir.encode("utf-8") if dflash_dir else None,
-            max_ctx, max_seats, use_graphs,
-        )
+        if hasattr(self.lib, "flint_engine_create_tp"):
+            self.eng = self.lib.flint_engine_create_tp(
+                model_dir.encode("utf-8"),
+                dflash_dir.encode("utf-8") if dflash_dir else None,
+                max_ctx, max_seats, use_graphs, self.tp_size,
+            )
+        else:
+            if self.tp_size > 1:
+                os.environ["FLINT_TP"] = str(self.tp_size)
+            self.eng = self.lib.flint_engine_create(
+                model_dir.encode("utf-8"),
+                dflash_dir.encode("utf-8") if dflash_dir else None,
+                max_ctx, max_seats, use_graphs,
+            )
         if not self.eng:
             raise RuntimeError("flint_engine_create failed")
         self.lock = threading.Lock()
@@ -206,7 +219,7 @@ def make_handler(rt: FlintRuntime, model_name: str):
 
         def do_GET(self):
             if self.path == "/health":
-                self._json(200, {"status": "ok", "model": model_name, "load_s": round(rt.info.load_s, 3)})
+                self._json(200, {"status": "ok", "model": model_name, "tp": rt.tp_size, "load_s": round(rt.info.load_s, 3)})
             elif self.path == "/metrics":
                 body = rt.render_metrics().encode("utf-8")
                 self.send_response(200)
@@ -222,18 +235,19 @@ def make_handler(rt: FlintRuntime, model_name: str):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(length).decode("utf-8"))
-            max_tokens = int(req.get("max_tokens", 256))
+            max_tokens = int(req.get("max_tokens", req.get("max_completion_tokens", 256)))
             draft_arg = req.get("draft", None)
             draft_opt = None if draft_arg is None else bool(draft_arg)
             if self.path == "/v1/chat/completions":
                 prompt = rt.format_chat(req.get("messages", []))
                 text, out_ids, st = rt.generate(prompt, max_tokens=max_tokens, draft=draft_opt)
+                fin = "length" if len(out_ids) >= max_tokens and (not out_ids or out_ids[-1] not in (150001, 150003, 150005, 150018)) else "stop"
                 self._json(200, {
                     "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                     "object": "chat.completion",
                     "created": int(time.time()),
                     "model": model_name,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": fin}],
                     "usage": {
                         "prompt_tokens": int(st.prompt_tokens),
                         "completion_tokens": int(st.generated_tokens),
@@ -250,12 +264,13 @@ def make_handler(rt: FlintRuntime, model_name: str):
             elif self.path == "/v1/completions":
                 prompt = req.get("prompt", "")
                 text, out_ids, st = rt.generate(prompt, max_tokens=max_tokens, draft=draft_opt)
+                fin = "length" if len(out_ids) >= max_tokens and (not out_ids or out_ids[-1] not in (150001, 150003, 150005, 150018)) else "stop"
                 self._json(200, {
                     "id": f"cmpl-{uuid.uuid4().hex[:12]}",
                     "object": "text_completion",
                     "created": int(time.time()),
                     "model": model_name,
-                    "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "text": text, "finish_reason": fin}],
                     "usage": {
                         "prompt_tokens": int(st.prompt_tokens),
                         "completion_tokens": int(st.generated_tokens),
@@ -278,12 +293,13 @@ def main():
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--seats", type=int, default=4)
+    ap.add_argument("--tp", type=int, default=1)
     ap.add_argument("--kv-cache-dir", default=None)
     args = ap.parse_args()
 
-    rt = FlintRuntime(args.lib, args.model, args.dflash, args.ctx, args.seats, 1, args.kv_cache_dir)
+    rt = FlintRuntime(args.lib, args.model, args.dflash, args.ctx, args.seats, 1, args.kv_cache_dir, tp_size=args.tp)
     print(f"[flint_openai_server] Serving {args.model_name} on http://{args.host}:{args.port} "
-          f"(load={rt.info.load_s:.2f}s, dflash={rt.use_dflash})", flush=True)
+          f"(tp={rt.tp_size}, load={rt.info.load_s:.2f}s, dflash={rt.use_dflash})", flush=True)
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.model_name))
     try:
         srv.serve_forever()

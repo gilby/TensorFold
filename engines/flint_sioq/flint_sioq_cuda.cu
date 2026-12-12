@@ -20,7 +20,9 @@
 
 #include "sioq_format.h"
 #include "sioq_kv_cache.h"
+#ifndef FLINT_NO_SM12X_READER
 #include "sioq_sm12x.h"
+#endif
 #include "flint_sioq_common.h"
 
 #include "flint_cuda_kernels.cu"
@@ -102,7 +104,8 @@ static int dflash_sioq_open_single_file(const char *path,
     const bool valid_ver = (hdr.magic == SIOQ_MAGIC_V6 &&
                             (hdr.version_major == SIOQ_VERSION_MAJOR_V6 ||
                              hdr.version_major == SIOQ_VERSION_MAJOR_V7 ||
-                             hdr.version_major == SIOQ_VERSION_MAJOR_V8));
+                             hdr.version_major == SIOQ_VERSION_MAJOR_V8 ||
+                             hdr.version_major == SIOQ_VERSION_MAJOR_V9));
     if (!valid_ver || hdr.header_bytes != (uint32_t)sizeof(sioq_file_header_t) ||
         hdr.shard_index != 0u || hdr.shard_count != 1u) {
         fprintf(stderr, "[flint_sioq] DFlash2 SiOQ bad header/magic: %s\n", path);
@@ -265,7 +268,7 @@ static const uint32_t FLINT_TAP_IDS[FLINT_NUM_TAPS] = {5, 15, 26, 36, 46};
 static const uint32_t FLINT_EOS_IDS[4] = {150001, 150003, 150005, 150018};
 static const uint32_t PREFILL_CHUNK = 2048;
 static const uint32_t SWA_RING_SLOTS = 2624; /* align64(513 + 2048) = 2624 -> 179.4 MiB fixed! */
-static const uint32_t DECODE_SPLITS_SWA  = 8;
+static const uint32_t DECODE_SPLITS_SWA  = 16;
 static const uint32_t DECODE_SPLITS_FULL_MAX = 144;
 
 typedef struct {
@@ -447,9 +450,103 @@ typedef struct {
     bool graph_absorb_ready[FLINT_MAX_SEATS][8];
 } dflash_state_t;
 
+typedef struct {
+    int dev;
+    uint32_t rank;
+    uint32_t heads_local;
+    uint32_t kv_heads_local;
+    uint32_t inter_local;
+    uint32_t shared_inter_local;
+    uint32_t exp_base;
+    uint32_t exp_count;
+    uint32_t vocab_offset;
+    uint32_t vocab_local;
+
+    uint8_t *weight_arena;
+    size_t   weight_arena_bytes;
+    const uint16_t *embed;
+    const uint16_t *final_norm;
+    flint_linear_t  lm_head;
+    flint_linear_t  lm_head_full; /* Rank 0 only, when DFlash2 enabled */
+    flint_layer_weights_t layers[FLINT_MAX_LAYERS];
+
+    uint8_t  *seat_kv[FLINT_MAX_SEATS];
+    void     **d_seat_k_ptrs[FLINT_MAX_LAYERS];
+    void     **d_seat_v_ptrs[FLINT_MAX_LAYERS];
+    uint16_t **d_seat_ks_ptrs[FLINT_MAX_LAYERS];
+    uint16_t **d_seat_vs_ptrs[FLINT_MAX_LAYERS];
+
+    uint32_t *d_ids;
+    int32_t  *d_pos;
+    uint32_t *d_argmax;
+    float    *d_argmax_val;
+    float    *d_resid;
+    float    *d_x;
+    float    *d_qkv;
+    float    *d_qn;
+    float    *d_o;
+    float    *d_y;
+    float    *d_shared;
+    float    *d_gu;
+    float    *d_act;
+    float    *d_router_logits;
+    int32_t  *d_pick;
+    float    *d_wts;
+    float    *d_ea;
+    float    *d_ey;
+    int32_t  *d_offsets;
+    int32_t  *d_order;
+    int32_t  *d_tile_exp;
+    int32_t  *d_tile_start;
+    int32_t  *d_tile_len;
+    int32_t  *d_num_tiles;
+    float    *d_pm;
+    float    *d_pl;
+    float    *d_po;
+    float    *d_logits;
+    float    *d_taps; /* Rank 0 only */
+    float    *d_sm70_xsc;
+    float    *d_sm70_xinv;
+    float    *d_sm70_act_sc;
+    float    *d_sm70_act_inv;
+    __half2  *d_sm70_xh2;
+    __half2  *d_sm70_eah2;
+
+    uint32_t *d_seq;
+    float    *d_my_hbuf;
+    float    *d_peer_hbuf;
+    volatile uint32_t *d_my_flag;
+    volatile uint32_t *d_peer_flag;
+
+    cudaStream_t stream;
+    cudaStream_t stream_aux;
+    cudaEvent_t  ev_fork;
+    cudaEvent_t  ev_join;
+
+    cudaGraphExec_t graph_m1[FLINT_MAX_SEATS];
+    bool graph_m1_ready[FLINT_MAX_SEATS];
+    cudaGraphExec_t graph_verify[FLINT_MAX_SEATS][9];
+    bool graph_verify_ready[FLINT_MAX_SEATS][9];
+    cudaGraphExec_t graph_c4;
+    bool graph_c4_ready;
+} flint_tp2_rank_t;
+
+typedef struct {
+    flint_tp2_rank_t r[2];
+    float    *h_buf[2];
+    uint32_t *h_flag[2];
+    uint32_t  slot_stride; /* PREFILL_CHUNK * hidden floats */
+} flint_tp2_state_t;
+
 struct flint_engine {
     flint_config_t cfg;
+    uint32_t tp_size;
+    flint_tp2_state_t *tp2;
+#ifndef FLINT_NO_SM12X_READER
     sioq_sm12x_reader_t *reader;       /* used if zero_copy_mmap */
+#else
+    void *reader;
+#endif
     sioq_reader_t *core_reader;        /* used if resident GPU */
     uint8_t *shard_dev[SIOQ_MAX_SHARDS];
     uint32_t shard_count;
@@ -532,6 +629,13 @@ struct flint_engine {
     float *d_po;
     float *d_logits;
     float *d_taps;
+    float *d_sm70_xsc;
+    float *d_sm70_xinv;
+    float *d_sm70_act_sc;
+    float *d_sm70_act_inv;
+    __half2 *d_sm70_xh2;
+    __half2 *d_sm70_eah2;
+    bool   tp2_ar_bf16;
 
     cudaStream_t stream;
     cudaStream_t stream_aux;
@@ -610,14 +714,25 @@ static void init_flint_default_config(flint_config_t *c) {
     }
 }
 
+static inline const sioq_reader_t *flint_get_core_reader(const flint_engine_t *eng) {
+#ifndef FLINT_NO_SM12X_READER
+    return eng->zero_copy_mmap ? sioq_sm12x_reader_core(eng->reader) : eng->core_reader;
+#else
+    return eng->core_reader;
+#endif
+}
+
 static int bind_sioq_bf16(const flint_engine_t *eng, const char *name, const uint16_t **out_ptr) {
-    const sioq_reader_t *core = eng->zero_copy_mmap ? sioq_sm12x_reader_core(eng->reader) : eng->core_reader;
+    const sioq_reader_t *core = flint_get_core_reader(eng);
     const sioq_tensor_desc_t *desc = sioq_reader_find_tensor(core, name);
     if (!desc) { fprintf(stderr, "[flint_sioq] missing tensor: %s\n", name); return -1; }
     const void *d = NULL;
+#ifndef FLINT_NO_SM12X_READER
     if (eng->zero_copy_mmap) {
         if (sioq_sm12x_tensor_dev_views(eng->reader, desc, &d, NULL, NULL) != SIOQ_OK || !d) return -1;
-    } else {
+    } else
+#endif
+    {
         d = eng->shard_dev[desc->shard_index] + desc->data_offset;
     }
     *out_ptr = (const uint16_t *)d;
@@ -627,11 +742,14 @@ static int bind_sioq_bf16(const flint_engine_t *eng, const char *name, const uin
 static int bind_sioq_linear(const flint_engine_t *eng, const char *name,
                             flint_linear_t *lin, uint32_t n_slices,
                             uint32_t end0, uint32_t end1) {
-    const sioq_reader_t *core = eng->zero_copy_mmap ? sioq_sm12x_reader_core(eng->reader) : eng->core_reader;
+    const sioq_reader_t *core = flint_get_core_reader(eng);
     const sioq_tensor_desc_t *desc = sioq_reader_find_tensor(core, name);
     if (!desc) { fprintf(stderr, "[flint_sioq] missing linear: %s\n", name); return -1; }
     memset(lin, 0, sizeof(*lin));
     lin->tier = desc->tier;
+    lin->scale_mode = desc->scale_mode;
+    lin->rotation = desc->rotation;
+    lin->tensor_flags = desc->reserved[0];
     lin->rows = desc->rows;
     lin->cols = desc->cols;
     lin->num_experts = desc->num_experts;
@@ -639,9 +757,12 @@ static int bind_sioq_linear(const flint_engine_t *eng, const char *name,
     lin->slice_ends[0] = end0;
     lin->slice_ends[1] = end1;
     lin->slice_ends[2] = desc->rows;
+#ifndef FLINT_NO_SM12X_READER
     if (eng->zero_copy_mmap) {
         if (sioq_sm12x_tensor_dev_views(eng->reader, desc, &lin->data, &lin->scales, &lin->aux) != SIOQ_OK) return -1;
-    } else {
+    } else
+#endif
+    {
         const uint8_t *base = eng->shard_dev[desc->shard_index];
         lin->data   = desc->data_bytes  ? (base + desc->data_offset)  : NULL;
         lin->scales = desc->scale_bytes ? (base + desc->scale_offset) : NULL;
@@ -1032,6 +1153,7 @@ static uint32_t grammar_propose(const grammar_state_t *g, uint32_t max_draft, ui
 static void dflash_trim_reset_for_prompt(flint_engine_t *eng, const uint32_t *prompt, uint32_t n_prompt) {
     dflash_state_t *df = &eng->df;
     if (!df->trim_enabled) return;
+    if (eng->tp_size > 1u) cudaSetDevice(0);
 
     /* Clear previous dynamic entries from membership table */
     for (uint32_t i = 0; i < df->trim_dyn_count; ++i) {
@@ -1091,6 +1213,7 @@ static void dflash_trim_reset_for_prompt(flint_engine_t *eng, const uint32_t *pr
 static void dflash_trim_maybe_add_token(flint_engine_t *eng, uint32_t tok, uint32_t *oov_ring_mask) {
     dflash_state_t *df = &eng->df;
     if (!df->trim_enabled || df->trim_fallback_full || tok >= eng->cfg.vocab) return;
+    if (eng->tp_size > 1u) cudaSetDevice(0);
     /* Script-range trigger on generated tokens too (omlx #6260) */
     if (df->h_tok_script &&
         (df->h_tok_script[tok] & (SCRIPT_BIT_CJK | SCRIPT_BIT_CYRILLIC | SCRIPT_BIT_ARABIC | SCRIPT_BIT_LATIN_EXT | SCRIPT_BIT_OTHER))) {
@@ -1228,7 +1351,7 @@ static int dflash_init(flint_engine_t *eng, const char *dflash_dir, const char *
         }
 
         /* Cryptographic pairing verification: drafter_target_sha256 == target weights_sha256 (or source_sha256) */
-        const sioq_reader_t *target_core = eng->zero_copy_mmap ? sioq_sm12x_reader_core(eng->reader) : eng->core_reader;
+        const sioq_reader_t *target_core = flint_get_core_reader(eng);
         uint8_t tgt_wt_sha[32] = {0}, tgt_src_sha[32] = {0};
         bool have_tgt_wt  = target_core && sioq_reader_weights_sha256(target_core, tgt_wt_sha);
         bool have_tgt_src = target_core && sioq_reader_source_sha256(target_core, tgt_src_sha);
@@ -1680,9 +1803,9 @@ static int dflash_init(flint_engine_t *eng, const char *dflash_dir, const char *
 
 static void encode_dflash_absorb(flint_engine_t *eng, uint32_t seat,
                                  const float *d_taps, uint32_t n_rows,
-                                 const uint32_t *d_abs_state, uint32_t start_pos_arg) {
+                                 const uint32_t *d_abs_state, uint32_t start_pos_arg,
+                                 cudaStream_t st) {
     dflash_state_t *df = &eng->df;
-    cudaStream_t st = eng->stream;
 
     if (df->is_nvfp4) {
         launch_flint_linear(&df->fc_q, d_taps, df->d_hidden, n_rows, st);
@@ -1719,31 +1842,33 @@ static void encode_dflash_absorb(flint_engine_t *eng, uint32_t seat,
     }
 }
 
-static void dflash_absorb(flint_engine_t *eng, uint32_t seat,
-                          const float *d_taps, uint32_t n_rows, uint32_t start_pos) {
+static void dflash_absorb_on_stream(flint_engine_t *eng, uint32_t seat,
+                                    const float *d_taps, uint32_t n_rows, uint32_t start_pos,
+                                    cudaStream_t st) {
     dflash_state_t *df = &eng->df;
     if (!df->enabled || n_rows == 0) return;
+    if (eng->tp_size > 1u) cudaSetDevice(0);
 
     if (eng->use_graphs && n_rows <= 7u && d_taps == eng->d_taps) {
         uint32_t h_abs[2] = {0u, start_pos};
-        cudaMemcpyAsync(df->d_abs_state, h_abs, sizeof(h_abs), cudaMemcpyHostToDevice, eng->stream);
+        cudaMemcpyAsync(df->d_abs_state, h_abs, sizeof(h_abs), cudaMemcpyHostToDevice, st);
         if (!df->graph_absorb_ready[seat][n_rows]) {
             cudaGraph_t g = NULL;
-            if (cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
-                encode_dflash_absorb(eng, seat, eng->d_taps, n_rows, df->d_abs_state, 0u);
-                cudaStreamEndCapture(eng->stream, &g);
+            if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                encode_dflash_absorb(eng, seat, eng->d_taps, n_rows, df->d_abs_state, 0u, st);
+                cudaStreamEndCapture(st, &g);
                 cudaGraphInstantiate(&df->graph_absorb[seat][n_rows], g, 0);
                 cudaGraphDestroy(g);
                 df->graph_absorb_ready[seat][n_rows] = true;
             }
         }
         if (df->graph_absorb_ready[seat][n_rows]) {
-            cudaGraphLaunch(df->graph_absorb[seat][n_rows], eng->stream);
+            cudaGraphLaunch(df->graph_absorb[seat][n_rows], st);
         } else {
-            encode_dflash_absorb(eng, seat, d_taps, n_rows, NULL, start_pos);
+            encode_dflash_absorb(eng, seat, d_taps, n_rows, NULL, start_pos, st);
         }
     } else {
-        encode_dflash_absorb(eng, seat, d_taps, n_rows, NULL, start_pos);
+        encode_dflash_absorb(eng, seat, d_taps, n_rows, NULL, start_pos, st);
     }
 
     if (df->ctx_end[seat] == 0 && start_pos > 0) df->ctx_begin[seat] = start_pos;
@@ -1751,6 +1876,11 @@ static void dflash_absorb(flint_engine_t *eng, uint32_t seat,
     if (df->ctx_end[seat] > df->window && df->ctx_end[seat] - df->window > df->ctx_begin[seat]) {
         df->ctx_begin[seat] = df->ctx_end[seat] - df->window;
     }
+}
+
+static void dflash_absorb(flint_engine_t *eng, uint32_t seat,
+                          const float *d_taps, uint32_t n_rows, uint32_t start_pos) {
+    dflash_absorb_on_stream(eng, seat, d_taps, n_rows, start_pos, eng->stream);
 }
 
 static inline float host_bf16_to_f32(uint16_t b) {
@@ -1847,8 +1977,10 @@ static void encode_dflash_propose(flint_engine_t *eng, uint32_t seat, bool use_t
 }
 
 static int dflash_propose_chain(flint_engine_t *eng, uint32_t seat,
-                                uint32_t anchor, uint32_t out_draft[7]) {
+                                uint32_t anchor, uint32_t out_draft[7],
+                                float out_probs[7] = NULL) {
     dflash_state_t *df = &eng->df;
+    if (eng->tp_size > 1u) cudaSetDevice(0);
     cudaStream_t st = eng->stream;
 
     uint32_t h_ids[8];
@@ -1913,9 +2045,11 @@ static int dflash_propose_chain(flint_engine_t *eng, uint32_t seat,
         }
         double best_sc = -1e30;
         uint32_t best_tok = h_cids[d * 16];
+        double scs[16];
+        int n_valid = 0;
         for (int i = 0; i < 16; ++i) {
             uint32_t tok = h_cids[d * 16 + i];
-            if (tok >= eng->cfg.vocab) continue;
+            if (tok >= eng->cfg.vocab) { scs[i] = -1e30; continue; }
             double edge = 0.0;
             if (df->is_nvfp4) {
                 const int8_t *s_row = df->succ_cb_i8 + (size_t)tok * FLINT_DFLASH_RANK;
@@ -1930,7 +2064,16 @@ static int dflash_propose_chain(flint_engine_t *eng, uint32_t seat,
                 }
             }
             double sc = (double)h_cvals[d * 16 + i] + 0.6 * edge;
+            scs[i] = sc;
+            ++n_valid;
             if (sc > best_sc) { best_sc = sc; best_tok = tok; }
+        }
+        if (out_probs) {
+            double z = 0.0;
+            for (int i = 0; i < 16; ++i) {
+                if (scs[i] > -1e20) z += exp(scs[i] - best_sc);
+            }
+            out_probs[d] = (n_valid > 0 && z > 0.0) ? (float)(1.0 / z) : 0.5f;
         }
         out_draft[d] = best_tok;
         parent = best_tok;
@@ -1947,9 +2090,21 @@ static void launch_flint_linear_prefill(
     const flint_linear_t *lin,
     const float *X, float *Out,
     uint32_t M, cudaStream_t stream,
-    bool prequant_fp8 = false) {
+    bool prequant_fp8 = false,
+    bool use_act_sc = false) {
     const uint32_t N = lin->rows;
     const uint32_t K = lin->cols;
+    if (flint_is_sm70() && M > 16u && lin->tier == 5u) {
+        float *sc  = use_act_sc ? eng->d_sm70_act_sc  : eng->d_sm70_xsc;
+        float *inv = use_act_sc ? eng->d_sm70_act_inv : eng->d_sm70_xinv;
+        if (sc && inv) {
+            if (!prequant_fp8) {
+                k_flint_sm70_row_scale<<<M, 128, 0, stream>>>(X, sc, inv, M, K);
+            }
+            launch_flint_linear_sm70_impl(lin, X, Out, M, stream, sc, inv);
+            return;
+        }
+    }
     if (M > 16u && lin->tier == 5u && (K & 127u) == 0u && eng->prefill_mode == 1) {
         if (!prequant_fp8) {
             k_flint_quant_act_fp8<<<dim3(K >> 6u, M), 32, 0, stream>>>(X, eng->d_act_codes, eng->d_act_row_sc, M, K);
@@ -2059,7 +2214,7 @@ static void encode_flint_forward(
                         else if (M <= 6u) k_flint_decode_attn_split_verify_fp8<6, 3><<<dim3(c->kv_heads, 1, nsplits), 256, 0, st>>>(eng->d_qn, kc8, vc8, ks, vs, eng->d_pos, eng->d_pm, eng->d_pl, eng->d_po, M, c->heads, c->kv_heads, stride_slots, nsplits, scale);
                         else              k_flint_decode_attn_split_verify_fp8<8, 3><<<dim3(c->kv_heads, 1, nsplits), 256, 0, st>>>(eng->d_qn, kc8, vc8, ks, vs, eng->d_pos, eng->d_pm, eng->d_pl, eng->d_po, M, c->heads, c->kv_heads, stride_slots, nsplits, scale);
                     }
-                } else if (!q_kmin) {
+                } else if (!q_kmin && !flint_is_sm70()) {
                     if (km == 1) {
                         k_flint_decode_attn_split_tc<1><<<dim3(c->kv_heads, M, nsplits), 128, 0, st>>>(
                             eng->d_qn, kc8, vc8, ks, vs, kc8_ptrs, vc8_ptrs, ks_ptrs, vs_ptrs, eng->d_pos,
@@ -2106,7 +2261,19 @@ static void encode_flint_forward(
                 k_flint_decode_attn_merge<<<dim3(c->heads, M), 128, 0, st>>>(
                     eng->d_pm, eng->d_pl, eng->d_po, L->sinks, eng->d_o, M, c->heads, nsplits, (km == 3) ? 1 : 0);
             } else {
-                if (km == 1) {
+                if (flint_is_sm70()) {
+                    if (km == 1) {
+                        k_flint_sm70_prefill_flash_hmma884_q8<1><<<dim3((M + 7u) / 8u, c->kv_heads), 256, 0, st>>>(
+                            eng->d_qn, kc8, vc8, ks, vs, L->sinks, eng->d_o, M, prefill_pos, c->heads, c->kv_heads, stride_slots, scale);
+                    } else if (km == 2) {
+                        k_flint_sm70_prefill_flash_hmma884_q8<2><<<dim3((M + 7u) / 8u, c->kv_heads), 256, 0, st>>>(
+                            eng->d_qn, kc8, vc8, ks, vs, L->sinks, eng->d_o, M, prefill_pos, c->heads, c->kv_heads, stride_slots, scale);
+                    } else {
+                        k_flint_sm70_prefill_flash_hmma884_q8<3><<<dim3((M + 7u) / 8u, c->kv_heads), 256, 0, st>>>(
+                            eng->d_qn, kc8, vc8, ks, vs, L->sinks, eng->d_o, M, prefill_pos, c->heads, c->kv_heads, stride_slots, scale);
+                        k_flint_fwht128_rows<<<dim3(c->heads, M), 32, 0, st>>>(eng->d_o, M, c->heads);
+                    }
+                } else if (km == 1) {
                     k_flint_prefill_flash_mma_fp8<1><<<dim3((M + 15u) / 16u, c->kv_heads), 256, 0, st>>>(
                         eng->d_qn, kc8, vc8, ks, vs, L->sinks, eng->d_o, M, prefill_pos, c->heads, c->kv_heads, stride_slots, scale);
                 } else if (km == 2) {
@@ -2154,13 +2321,19 @@ static void encode_flint_forward(
                 k_flint_decode_attn_merge<<<dim3(c->heads, M), 128, 0, st>>>(
                     eng->d_pm, eng->d_pl, eng->d_po, L->sinks, eng->d_o, M, c->heads, nsplits);
             } else {
-                k_flint_prefill_flash_mma<<<dim3((M + 15u) / 16u, c->kv_heads), 256, 0, st>>>(
-                    eng->d_qn, kc, vc, L->sinks, eng->d_o,
-                    M, prefill_pos, c->heads, c->kv_heads, ring, window, scale);
+                if (flint_is_sm70()) {
+                    k_flint_sm70_prefill_flash_hmma884_swa<<<dim3((M + 7u) / 8u, c->kv_heads), 256, 0, st>>>(
+                        eng->d_qn, kc, vc, L->sinks, eng->d_o,
+                        M, prefill_pos, c->heads, c->kv_heads, ring, window, scale);
+                } else {
+                    k_flint_prefill_flash_mma<<<dim3((M + 15u) / 16u, c->kv_heads), 256, 0, st>>>(
+                        eng->d_qn, kc, vc, L->sinks, eng->d_o,
+                        M, prefill_pos, c->heads, c->kv_heads, ring, window, scale);
+                }
             }
         }
 
-        launch_flint_linear_prefill(eng, &L->o_proj, eng->d_o, eng->d_y, M, st);
+        launch_flint_linear_prefill(eng, &L->o_proj, eng->d_o, eng->d_y, M, st, false, true);
         k_flint_add_norm<<<M, 256, 0, st>>>(eng->d_resid, eng->d_y, L->post_norm, eng->d_x, M, H, c->eps);
 
         const uint16_t *next_in_norm = (i + 1u < c->layers) ? eng->layers[i + 1u].input_norm : NULL;
@@ -2170,12 +2343,12 @@ static void encode_flint_forward(
             launch_flint_linear_prefill(eng, &L->dense_gu, eng->d_x, eng->d_gu, M, st);
             k_flint_swiglu_gu<<<dim3((c->intermediate + 255u) / 256u, M), 256, 0, st>>>(
                 eng->d_gu, eng->d_act, M, c->intermediate);
-            launch_flint_linear_prefill(eng, &L->dense_down, eng->d_act, eng->d_y, M, st);
+            launch_flint_linear_prefill(eng, &L->dense_down, eng->d_act, eng->d_y, M, st, false, true);
             k_flint_add_norm<<<M, 256, 0, st>>>(eng->d_resid, eng->d_y, next_in_norm, next_x, M, H, c->eps);
         } else {
             /* Overlap shared expert on stream_aux with router + tile-build + routed MoE (sglang #55440) */
             cudaStream_t st_sh = st;
-            if (M >= 2u && M <= 16u && eng->stream_aux) {
+            if (M <= 16u && eng->stream_aux) {
                 cudaEventRecord(eng->ev_fork, st);
                 cudaStreamWaitEvent(eng->stream_aux, eng->ev_fork, 0);
                 st_sh = eng->stream_aux;
@@ -2183,13 +2356,63 @@ static void encode_flint_forward(
             launch_flint_linear_prefill(eng, &L->shared_gu, eng->d_x, eng->d_gu, M, st_sh);
             k_flint_swiglu_gu<<<dim3((c->shared_intermediate + 255u) / 256u, M), 256, 0, st_sh>>>(
                 eng->d_gu, eng->d_act, M, c->shared_intermediate);
-            launch_flint_linear_prefill(eng, &L->shared_down, eng->d_act, eng->d_shared, M, st_sh);
+            launch_flint_linear_prefill(eng, &L->shared_down, eng->d_act, eng->d_shared, M, st_sh, false, true);
 
             launch_flint_bf16_linear(eng->d_x, L->router, eng->d_router_logits, M, c->experts, H, st);
             k_flint_route_pick<<<M, 32, 0, st>>>(eng->d_router_logits, eng->d_pick, eng->d_wts, M, c->experts, c->topk);
 
             const uint32_t slots = M * c->topk;
-            if (M == 1u) {
+            if (flint_is_sm70()) {
+                if (M == 1u) {
+                    k_flint_sm70_moe_nvfp4_gu_m1<<<dim3((c->moe_intermediate + 3u) / 4u, slots), 128, 0, st>>>(
+                        eng->d_x, eng->d_pick,
+                        (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
+                        (const uint8_t *)L->exp_up.data, (const uint8_t *)L->exp_up.scales, (const float *)L->exp_up.aux,
+                        eng->d_ea, c->moe_intermediate, H, 0u, c->experts);
+                    k_flint_sm70_moe_nvfp4_down_m1<<<dim3((H + 15u) / 16u, slots), 256, 0, st>>>(
+                        eng->d_ea, eng->d_pick,
+                        (const uint8_t *)L->exp_down.data, (const uint8_t *)L->exp_down.scales, (const float *)L->exp_down.aux,
+                        eng->d_ey, H, c->moe_intermediate, 0u, c->experts);
+                } else if (M <= 16u) {
+                    const uint32_t max_tiles = slots;
+                    k_flint_moe_build_tiles_fast_ep<<<1, 256, 0, st>>>(
+                        eng->d_pick, eng->d_offsets, eng->d_order,
+                        eng->d_tile_exp, eng->d_tile_start, eng->d_tile_len, eng->d_num_tiles,
+                        slots, 0u, c->experts);
+                    k_flint_sm70_moe_nvfp4_grouped_gu_simt<<<dim3((c->moe_intermediate + 15u) / 16u, max_tiles), 256, 0, st>>>(
+                        eng->d_x, eng->d_order,
+                        (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
+                        (const uint8_t *)L->exp_up.data, (const uint8_t *)L->exp_up.scales, (const float *)L->exp_up.aux,
+                        eng->d_tile_exp, eng->d_tile_start, eng->d_tile_len, eng->d_num_tiles,
+                        eng->d_ea, c->moe_intermediate, H, c->topk);
+                    k_flint_sm70_moe_nvfp4_grouped_down_simt<<<dim3((H + 31u) / 32u, max_tiles), 256, 0, st>>>(
+                        eng->d_ea,
+                        (const uint8_t *)L->exp_down.data, (const uint8_t *)L->exp_down.scales, (const float *)L->exp_down.aux,
+                        eng->d_tile_exp, eng->d_tile_start, eng->d_tile_len, eng->d_num_tiles,
+                        eng->d_order, eng->d_ey, H, c->moe_intermediate);
+                } else {
+                    const uint32_t max_tiles = c->experts + (slots + 63u) / 64u;
+                    k_flint_moe_build_tiles_ep<<<1, 256, 0, st>>>(
+                        eng->d_pick, eng->d_offsets, eng->d_order,
+                        eng->d_tile_exp, eng->d_tile_start, eng->d_tile_len, eng->d_num_tiles,
+                        slots, 0u, c->experts, 64);
+                    k_flint_sm70_moe_nvfp4_grouped_gu_wmma<64, 8><<<dim3((c->moe_intermediate + 63u) / 64u, max_tiles), 256, 0, st>>>(
+                        eng->d_x, eng->d_order,
+                        (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
+                        (const uint8_t *)L->exp_up.data, (const uint8_t *)L->exp_up.scales, (const float *)L->exp_up.aux,
+                        eng->d_tile_exp, eng->d_tile_start, eng->d_tile_len, eng->d_num_tiles,
+                        eng->d_ea, c->moe_intermediate, H, c->topk,
+                        eng->d_sm70_xsc, eng->d_sm70_xinv);
+                    k_flint_sm70_row_scale<<<slots, 128, 0, st>>>(
+                        eng->d_ea, eng->d_sm70_act_sc, eng->d_sm70_act_inv, slots, c->moe_intermediate);
+                    k_flint_sm70_moe_nvfp4_grouped_down_wmma<64, 8, 128u><<<dim3((H + 127u) / 128u, max_tiles), 256, 0, st>>>(
+                        eng->d_ea,
+                        (const uint8_t *)L->exp_down.data, (const uint8_t *)L->exp_down.scales, (const float *)L->exp_down.aux,
+                        eng->d_tile_exp, eng->d_tile_start, eng->d_tile_len, eng->d_num_tiles,
+                        eng->d_order, eng->d_ey, H, c->moe_intermediate,
+                        eng->d_sm70_act_sc, eng->d_sm70_act_inv);
+                }
+            } else if (M == 1u) {
                 k_flint_moe_nvfp4_gate_up_swiglu_m1<<<dim3((c->moe_intermediate + 3u) / 4u, slots), 128, 0, st>>>(
                     eng->d_x, eng->d_pick,
                     (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
@@ -2322,6 +2545,1032 @@ static void encode_flint_forward(
 }
 
 /* =========================================================================
+ * Native TP2 (Non-P2P Mapped-Host All-Reduce + EP-in-TP2) Runtime
+ * ========================================================================= */
+
+static inline size_t tp2_align256(size_t v) { return (v + 255ULL) & ~255ULL; }
+
+static int tp2_upload_or_size_rank(flint_engine_t *eng, flint_tp2_rank_t *rk,
+                                   bool want_dflash, bool dry_run) {
+    const sioq_reader_t *core = flint_get_core_reader(eng);
+    const flint_config_t *c = &eng->cfg;
+    const uint32_t rank = rk->rank;
+    size_t off = 0;
+
+    uint8_t *h_stage = NULL;
+    size_t h_stage_cap = 0;
+    auto ensure_stage = [&](size_t need) -> uint8_t * {
+        if (dry_run) return NULL;
+        if (need > h_stage_cap) {
+            free(h_stage);
+            h_stage_cap = (need + (1ULL << 20)) & ~((1ULL << 20) - 1ULL);
+            h_stage = (uint8_t *)malloc(h_stage_cap);
+        }
+        return h_stage;
+    };
+
+    auto alloc_upload = [&](const void *src, size_t nbytes, const void **out_dev) -> int {
+        if (nbytes == 0u) { if (!dry_run && out_dev) *out_dev = NULL; return 0; }
+        off = tp2_align256(off);
+        if (!dry_run) {
+            uint8_t *dst = rk->weight_arena + off;
+            if (cudaMemcpy(dst, src, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+            if (out_dev) *out_dev = dst;
+        }
+        off += nbytes;
+        return 0;
+    };
+
+    auto load_bf16_full = [&](const char *name, const uint16_t **out_ptr) -> int {
+        const sioq_tensor_desc_t *d = sioq_reader_find_tensor(core, name);
+        if (!d) { fprintf(stderr, "[flint_tp2] missing bf16: %s\n", name); return -1; }
+        const void *hd = NULL;
+        if (!dry_run) {
+            if (sioq_reader_tensor_views(core, d, &hd, NULL, NULL) != SIOQ_OK || !hd) return -1;
+        }
+        const void *dp = NULL;
+        if (alloc_upload(hd, (size_t)d->data_bytes, &dp) != 0) return -1;
+        if (!dry_run) *out_ptr = (const uint16_t *)dp;
+        return 0;
+    };
+
+    auto load_bf16_half = [&](const char *name, const uint16_t **out_ptr) -> int {
+        const sioq_tensor_desc_t *d = sioq_reader_find_tensor(core, name);
+        if (!d) { fprintf(stderr, "[flint_tp2] missing bf16 half: %s\n", name); return -1; }
+        const size_t half_b = (size_t)d->data_bytes / 2u;
+        const void *hd = NULL;
+        if (!dry_run) {
+            if (sioq_reader_tensor_views(core, d, &hd, NULL, NULL) != SIOQ_OK || !hd) return -1;
+            hd = (const uint8_t *)hd + rank * half_b;
+        }
+        const void *dp = NULL;
+        if (alloc_upload(hd, half_b, &dp) != 0) return -1;
+        if (!dry_run) *out_ptr = (const uint16_t *)dp;
+        return 0;
+    };
+
+    /* Load full NVFP4 linear (e.g. Rank 0 full lm_head for DFlash2) */
+    auto load_nvfp4_full = [&](const char *name, flint_linear_t *lin) -> int {
+        const sioq_tensor_desc_t *d = sioq_reader_find_tensor(core, name);
+        if (!d || d->tier != SIOQ_TIER_NATIVE_NVFP4) return -1;
+        const void *hd = NULL, *hs = NULL, *ha = NULL;
+        if (!dry_run) {
+            if (sioq_reader_tensor_views(core, d, &hd, &hs, &ha) != SIOQ_OK) return -1;
+            memset(lin, 0, sizeof(*lin));
+            lin->tier = d->tier; lin->rows = d->rows; lin->cols = d->cols;
+            lin->num_experts = d->num_experts; lin->num_slices = 1u;
+            lin->slice_ends[0] = lin->slice_ends[1] = lin->slice_ends[2] = d->rows;
+            if (ha && d->aux_bytes >= 4u) memcpy(lin->scale2_host, ha, sizeof(float));
+        }
+        const void *dp = NULL, *sp = NULL, *ap = NULL;
+        if (alloc_upload(hd, (size_t)d->data_bytes, &dp) != 0) return -1;
+        if (alloc_upload(hs, (size_t)d->scale_bytes, &sp) != 0) return -1;
+        if (alloc_upload(ha, (size_t)d->aux_bytes, &ap) != 0) return -1;
+        if (!dry_run) { lin->data = dp; lin->scales = sp; lin->aux = ap; }
+        return 0;
+    };
+
+    /* Load contiguous row-half of NVFP4 linear (lm_head [150144, 2048] -> [75072, 2048] or EP experts 0..127 / 128..255) */
+    auto load_nvfp4_contig_half = [&](const char *name, flint_linear_t *lin, bool is_ep_moe) -> int {
+        const sioq_tensor_desc_t *d = sioq_reader_find_tensor(core, name);
+        if (!d || d->tier != SIOQ_TIER_NATIVE_NVFP4) { fprintf(stderr, "[flint_tp2] missing nvfp4: %s\n", name); return -1; }
+        const size_t db = (size_t)d->data_bytes / 2u;
+        const size_t sb = (size_t)d->scale_bytes / 2u;
+        const size_t ab = is_ep_moe ? ((size_t)d->aux_bytes / 2u) : (size_t)d->aux_bytes;
+        const void *hd = NULL, *hs = NULL, *ha = NULL;
+        if (!dry_run) {
+            if (sioq_reader_tensor_views(core, d, &hd, &hs, &ha) != SIOQ_OK) return -1;
+            memset(lin, 0, sizeof(*lin));
+            lin->tier = d->tier;
+            lin->rows = d->rows / 2u;
+            lin->cols = d->cols;
+            lin->num_experts = is_ep_moe ? (d->num_experts / 2u) : 1u;
+            lin->num_slices = 1u;
+            lin->slice_ends[0] = lin->slice_ends[1] = lin->slice_ends[2] = lin->rows;
+            if (!is_ep_moe && ha && d->aux_bytes >= 4u) memcpy(lin->scale2_host, ha, sizeof(float));
+            hd = (const uint8_t *)hd + rank * db;
+            hs = (const uint8_t *)hs + rank * sb;
+            if (is_ep_moe && ha) ha = (const uint8_t *)ha + rank * ab;
+        }
+        const void *dp = NULL, *sp = NULL, *ap = NULL;
+        if (alloc_upload(hd, db, &dp) != 0) return -1;
+        if (alloc_upload(hs, sb, &sp) != 0) return -1;
+        if (alloc_upload(ha, ab, &ap) != 0) return -1;
+        if (!dry_run) { lin->data = dp; lin->scales = sp; lin->aux = ap; }
+        return 0;
+    };
+
+    /* Load column-parallel multi-slice NVFP4 (qkv: 3 slices, gate_up: 2 slices) */
+    auto load_nvfp4_col_slices = [&](const char *name, flint_linear_t *lin,
+                                     uint32_t n_slices, const uint32_t *slice_rows) -> int {
+        const sioq_tensor_desc_t *d = sioq_reader_find_tensor(core, name);
+        if (!d || d->tier != SIOQ_TIER_NATIVE_NVFP4) { fprintf(stderr, "[flint_tp2] missing col_slices: %s\n", name); return -1; }
+        const uint32_t K = d->cols;
+        const size_t row_cb = K >> 1u;
+        const size_t row_sb = K >> 4u;
+        uint32_t out_rows = 0u;
+        for (uint32_t s = 0u; s < n_slices; ++s) out_rows += slice_rows[s] / 2u;
+        const size_t out_db = (size_t)out_rows * row_cb;
+        const size_t out_sb = (size_t)out_rows * row_sb;
+
+        uint8_t *stg_d = ensure_stage(out_db);
+        const void *hd = NULL, *hs = NULL, *ha = NULL;
+        if (!dry_run) {
+            if (!stg_d || sioq_reader_tensor_views(core, d, &hd, &hs, &ha) != SIOQ_OK) return -1;
+            const uint8_t *src_d = (const uint8_t *)hd;
+            size_t src_r = 0u, dst_r = 0u;
+            for (uint32_t s = 0u; s < n_slices; ++s) {
+                uint32_t half_r = slice_rows[s] / 2u;
+                memcpy(stg_d + dst_r * row_cb, src_d + (src_r + rank * half_r) * row_cb, (size_t)half_r * row_cb);
+                src_r += slice_rows[s];
+                dst_r += half_r;
+            }
+        }
+        const void *dp = NULL, *sp = NULL, *ap = NULL;
+        if (alloc_upload(stg_d, out_db, &dp) != 0) return -1;
+
+        uint8_t *stg_s = ensure_stage(out_sb);
+        if (!dry_run) {
+            if (!stg_s) return -1;
+            const uint8_t *src_s = (const uint8_t *)hs;
+            size_t src_r = 0u, dst_r = 0u;
+            for (uint32_t s = 0u; s < n_slices; ++s) {
+                uint32_t half_r = slice_rows[s] / 2u;
+                memcpy(stg_s + dst_r * row_sb, src_s + (src_r + rank * half_r) * row_sb, (size_t)half_r * row_sb);
+                src_r += slice_rows[s];
+                dst_r += half_r;
+            }
+        }
+        if (alloc_upload(stg_s, out_sb, &sp) != 0) return -1;
+        if (alloc_upload(ha, (size_t)d->aux_bytes, &ap) != 0) return -1;
+
+        if (!dry_run) {
+            memset(lin, 0, sizeof(*lin));
+            lin->tier = d->tier; lin->rows = out_rows; lin->cols = K;
+            lin->num_experts = 1u; lin->num_slices = n_slices;
+            uint32_t acc_r = 0u;
+            for (uint32_t s = 0u; s < n_slices; ++s) { acc_r += slice_rows[s] / 2u; lin->slice_ends[s] = acc_r; }
+            for (uint32_t s = n_slices; s < 3u; ++s) lin->slice_ends[s] = out_rows;
+            uint32_t cnt = (uint32_t)(d->aux_bytes / 4u);
+            if (cnt > 3u) cnt = 3u;
+            if (ha && cnt > 0u) memcpy(lin->scale2_host, ha, cnt * sizeof(float));
+            lin->data = dp; lin->scales = sp; lin->aux = ap;
+        }
+        return 0;
+    };
+
+    /* Load row-parallel (split along K) NVFP4 linear (o_proj, dense_down, shared_down) */
+    auto load_nvfp4_row_split_k = [&](const char *name, flint_linear_t *lin) -> int {
+        const sioq_tensor_desc_t *d = sioq_reader_find_tensor(core, name);
+        if (!d || d->tier != SIOQ_TIER_NATIVE_NVFP4) { fprintf(stderr, "[flint_tp2] missing row_split_k: %s\n", name); return -1; }
+        const uint32_t N = d->rows;
+        const uint32_t K = d->cols;
+        const uint32_t Kh = K / 2u;
+        const size_t full_cb = K >> 1u, half_cb = Kh >> 1u;
+        const size_t full_sb = K >> 4u, half_sb = Kh >> 4u;
+        const size_t out_db = (size_t)N * half_cb;
+        const size_t out_sb = (size_t)N * half_sb;
+
+        uint8_t *stg_d = ensure_stage(out_db);
+        const void *hd = NULL, *hs = NULL, *ha = NULL;
+        if (!dry_run) {
+            if (!stg_d || sioq_reader_tensor_views(core, d, &hd, &hs, &ha) != SIOQ_OK) return -1;
+            const uint8_t *src_d = (const uint8_t *)hd;
+            for (uint32_t n = 0u; n < N; ++n) {
+                memcpy(stg_d + (size_t)n * half_cb, src_d + (size_t)n * full_cb + rank * half_cb, half_cb);
+            }
+        }
+        const void *dp = NULL, *sp = NULL, *ap = NULL;
+        if (alloc_upload(stg_d, out_db, &dp) != 0) return -1;
+
+        uint8_t *stg_s = ensure_stage(out_sb);
+        if (!dry_run) {
+            if (!stg_s) return -1;
+            const uint8_t *src_s = (const uint8_t *)hs;
+            for (uint32_t n = 0u; n < N; ++n) {
+                memcpy(stg_s + (size_t)n * half_sb, src_s + (size_t)n * full_sb + rank * half_sb, half_sb);
+            }
+        }
+        if (alloc_upload(stg_s, out_sb, &sp) != 0) return -1;
+        if (alloc_upload(ha, (size_t)d->aux_bytes, &ap) != 0) return -1;
+
+        if (!dry_run) {
+            memset(lin, 0, sizeof(*lin));
+            lin->tier = d->tier; lin->rows = N; lin->cols = Kh;
+            lin->num_experts = 1u; lin->num_slices = 1u;
+            lin->slice_ends[0] = lin->slice_ends[1] = lin->slice_ends[2] = N;
+            if (ha && d->aux_bytes >= 4u) memcpy(lin->scale2_host, ha, sizeof(float));
+            lin->data = dp; lin->scales = sp; lin->aux = ap;
+        }
+        return 0;
+    };
+
+    /* Load TP2-sharded MoE expert NVFP4 split along N (exp_gate/exp_up: [E, N, K] -> [E, N/2, K]) */
+    auto load_nvfp4_exp_split_n = [&](const char *name, flint_linear_t *lin) -> int {
+        const sioq_tensor_desc_t *d = sioq_reader_find_tensor(core, name);
+        if (!d || d->tier != SIOQ_TIER_NATIVE_NVFP4) { fprintf(stderr, "[flint_tp2] missing exp_split_n: %s\n", name); return -1; }
+        const uint32_t E = d->num_experts ? d->num_experts : 1u;
+        const uint32_t N = d->rows / E, Nh = N / 2u, K = d->cols;
+        const size_t row_db = K >> 1u, row_sb = K >> 4u;
+        const size_t full_edb = (size_t)N * row_db, half_edb = (size_t)Nh * row_db;
+        const size_t full_esb = (size_t)N * row_sb, half_esb = (size_t)Nh * row_sb;
+        const size_t out_db = (size_t)E * half_edb, out_sb = (size_t)E * half_esb;
+
+        uint8_t *stg_d = ensure_stage(out_db);
+        const void *hd = NULL, *hs = NULL, *ha = NULL;
+        if (!dry_run) {
+            if (!stg_d || sioq_reader_tensor_views(core, d, &hd, &hs, &ha) != SIOQ_OK) return -1;
+            const uint8_t *src_d = (const uint8_t *)hd;
+            for (uint32_t e = 0u; e < E; ++e) {
+                memcpy(stg_d + (size_t)e * half_edb, src_d + (size_t)e * full_edb + rank * half_edb, half_edb);
+            }
+        }
+        const void *dp = NULL, *sp = NULL, *ap = NULL;
+        if (alloc_upload(stg_d, out_db, &dp) != 0) return -1;
+
+        uint8_t *stg_s = ensure_stage(out_sb);
+        if (!dry_run) {
+            if (!stg_s) return -1;
+            const uint8_t *src_s = (const uint8_t *)hs;
+            for (uint32_t e = 0u; e < E; ++e) {
+                memcpy(stg_s + (size_t)e * half_esb, src_s + (size_t)e * full_esb + rank * half_esb, half_esb);
+            }
+        }
+        if (alloc_upload(stg_s, out_sb, &sp) != 0) return -1;
+        if (alloc_upload(ha, (size_t)d->aux_bytes, &ap) != 0) return -1;
+
+        if (!dry_run) {
+            memset(lin, 0, sizeof(*lin));
+            lin->tier = d->tier; lin->rows = Nh; lin->cols = K;
+            lin->num_experts = E; lin->num_slices = 1u;
+            lin->slice_ends[0] = lin->slice_ends[1] = lin->slice_ends[2] = Nh;
+            lin->data = dp; lin->scales = sp; lin->aux = ap;
+        }
+        return 0;
+    };
+
+    /* Load TP2-sharded MoE expert NVFP4 split along K (exp_down: [E, N, K] -> [E, N, K/2]) */
+    auto load_nvfp4_exp_split_k = [&](const char *name, flint_linear_t *lin) -> int {
+        const sioq_tensor_desc_t *d = sioq_reader_find_tensor(core, name);
+        if (!d || d->tier != SIOQ_TIER_NATIVE_NVFP4) { fprintf(stderr, "[flint_tp2] missing exp_split_k: %s\n", name); return -1; }
+        const uint32_t E = d->num_experts ? d->num_experts : 1u;
+        const uint32_t N = d->rows / E, K = d->cols, Kh = K / 2u;
+        const size_t full_cb = K >> 1u, half_cb = Kh >> 1u;
+        const size_t full_sb = K >> 4u, half_sb = Kh >> 4u;
+        const size_t total_rows = (size_t)E * N;
+        const size_t out_db = total_rows * half_cb, out_sb = total_rows * half_sb;
+
+        uint8_t *stg_d = ensure_stage(out_db);
+        const void *hd = NULL, *hs = NULL, *ha = NULL;
+        if (!dry_run) {
+            if (!stg_d || sioq_reader_tensor_views(core, d, &hd, &hs, &ha) != SIOQ_OK) return -1;
+            const uint8_t *src_d = (const uint8_t *)hd;
+            for (size_t r = 0u; r < total_rows; ++r) {
+                memcpy(stg_d + r * half_cb, src_d + r * full_cb + rank * half_cb, half_cb);
+            }
+        }
+        const void *dp = NULL, *sp = NULL, *ap = NULL;
+        if (alloc_upload(stg_d, out_db, &dp) != 0) return -1;
+
+        uint8_t *stg_s = ensure_stage(out_sb);
+        if (!dry_run) {
+            if (!stg_s) return -1;
+            const uint8_t *src_s = (const uint8_t *)hs;
+            for (size_t r = 0u; r < total_rows; ++r) {
+                memcpy(stg_s + r * half_sb, src_s + r * full_sb + rank * half_sb, half_sb);
+            }
+        }
+        if (alloc_upload(stg_s, out_sb, &sp) != 0) return -1;
+        if (alloc_upload(ha, (size_t)d->aux_bytes, &ap) != 0) return -1;
+
+        if (!dry_run) {
+            memset(lin, 0, sizeof(*lin));
+            lin->tier = d->tier; lin->rows = N; lin->cols = Kh;
+            lin->num_experts = E; lin->num_slices = 1u;
+            lin->slice_ends[0] = lin->slice_ends[1] = lin->slice_ends[2] = N;
+            lin->data = dp; lin->scales = sp; lin->aux = ap;
+        }
+        return 0;
+    };
+
+    int rc = 0;
+    if (load_bf16_full("model.embed_tokens.weight", &rk->embed) != 0) { rc = -1; goto done; }
+    if (load_bf16_full("model.norm.weight", &rk->final_norm) != 0) { rc = -1; goto done; }
+    if (load_nvfp4_contig_half("lm_head", &rk->lm_head, false) != 0) { rc = -1; goto done; }
+    if (rank == 0u && want_dflash) {
+        if (load_nvfp4_full("lm_head", &rk->lm_head_full) != 0) { rc = -1; goto done; }
+    }
+
+    {
+        const uint32_t qkv_slices[3] = { c->heads * c->head_dim, c->kv_heads * c->head_dim, c->kv_heads * c->head_dim };
+        const uint32_t dgu_slices[2] = { c->intermediate, c->intermediate };
+        const uint32_t sgu_slices[2] = { c->shared_intermediate, c->shared_intermediate };
+
+        for (uint32_t i = 0u; i < c->layers; ++i) {
+            char k[128];
+            flint_layer_weights_t *L = &rk->layers[i];
+            snprintf(k, sizeof(k), "model.layers.%u.input_layernorm.weight", i);
+            if (load_bf16_full(k, &L->input_norm) != 0) { rc = -1; goto done; }
+            snprintf(k, sizeof(k), "model.layers.%u.post_attention_layernorm.weight", i);
+            if (load_bf16_full(k, &L->post_norm) != 0) { rc = -1; goto done; }
+            snprintf(k, sizeof(k), "model.layers.%u.self_attn.q_norm.weight", i);
+            if (load_bf16_full(k, &L->q_norm) != 0) { rc = -1; goto done; }
+            snprintf(k, sizeof(k), "model.layers.%u.self_attn.k_norm.weight", i);
+            if (load_bf16_full(k, &L->k_norm) != 0) { rc = -1; goto done; }
+            snprintf(k, sizeof(k), "model.layers.%u.self_attn.softmax_offset", i);
+            if (load_bf16_half(k, &L->sinks) != 0) { rc = -1; goto done; }
+            snprintf(k, sizeof(k), "model.layers.%u.self_attn.qkv_proj", i);
+            if (load_nvfp4_col_slices(k, &L->qkv, 3u, qkv_slices) != 0) { rc = -1; goto done; }
+            snprintf(k, sizeof(k), "model.layers.%u.self_attn.o_proj", i);
+            if (load_nvfp4_row_split_k(k, &L->o_proj) != 0) { rc = -1; goto done; }
+
+            if (!c->is_moe[i]) {
+                snprintf(k, sizeof(k), "model.layers.%u.mlp.gate_up_proj", i);
+                if (load_nvfp4_col_slices(k, &L->dense_gu, 2u, dgu_slices) != 0) { rc = -1; goto done; }
+                snprintf(k, sizeof(k), "model.layers.%u.mlp.down_proj", i);
+                if (load_nvfp4_row_split_k(k, &L->dense_down) != 0) { rc = -1; goto done; }
+            } else {
+                snprintf(k, sizeof(k), "model.layers.%u.mlp.gate.weight", i);
+                if (load_bf16_full(k, &L->router) != 0) { rc = -1; goto done; }
+                snprintf(k, sizeof(k), "model.layers.%u.mlp.shared_expert.gate_up_proj", i);
+                if (load_nvfp4_col_slices(k, &L->shared_gu, 2u, sgu_slices) != 0) { rc = -1; goto done; }
+                snprintf(k, sizeof(k), "model.layers.%u.mlp.shared_expert.down_proj", i);
+                if (load_nvfp4_row_split_k(k, &L->shared_down) != 0) { rc = -1; goto done; }
+                snprintf(k, sizeof(k), "model.layers.%u.mlp.experts.gate_proj", i);
+                if (load_nvfp4_contig_half(k, &L->exp_gate, true) != 0) { rc = -1; goto done; }
+                snprintf(k, sizeof(k), "model.layers.%u.mlp.experts.up_proj", i);
+                if (load_nvfp4_contig_half(k, &L->exp_up, true) != 0) { rc = -1; goto done; }
+                snprintf(k, sizeof(k), "model.layers.%u.mlp.experts.down_proj", i);
+                if (load_nvfp4_contig_half(k, &L->exp_down, true) != 0) { rc = -1; goto done; }
+            }
+        }
+    }
+
+    if (dry_run) rk->weight_arena_bytes = tp2_align256(off);
+
+done:
+    free(h_stage);
+    return rc;
+}
+
+static void tp2_destroy(flint_engine_t *eng) {
+    if (!eng || !eng->tp2) return;
+    flint_tp2_state_t *tp = eng->tp2;
+    for (int r = 0; r < 2; ++r) {
+        flint_tp2_rank_t *rk = &tp->r[r];
+        cudaSetDevice(rk->dev);
+        for (uint32_t s = 0u; s < FLINT_MAX_SEATS; ++s) {
+            if (rk->graph_m1_ready[s]) cudaGraphExecDestroy(rk->graph_m1[s]);
+            for (int vm = 0; vm <= 8; ++vm) {
+                if (rk->graph_verify_ready[s][vm]) cudaGraphExecDestroy(rk->graph_verify[s][vm]);
+            }
+            if (rk->seat_kv[s]) cudaFree(rk->seat_kv[s]);
+        }
+        if (rk->graph_c4_ready) cudaGraphExecDestroy(rk->graph_c4);
+        for (uint32_t i = 0u; i < FLINT_MAX_LAYERS; ++i) {
+            if (rk->d_seat_k_ptrs[i]) cudaFree(rk->d_seat_k_ptrs[i]);
+            if (rk->d_seat_v_ptrs[i]) cudaFree(rk->d_seat_v_ptrs[i]);
+            if (rk->d_seat_ks_ptrs[i]) cudaFree(rk->d_seat_ks_ptrs[i]);
+            if (rk->d_seat_vs_ptrs[i]) cudaFree(rk->d_seat_vs_ptrs[i]);
+        }
+        cudaFree(rk->weight_arena);
+        cudaFree(rk->d_ids); cudaFree(rk->d_pos); cudaFree(rk->d_argmax); cudaFree(rk->d_argmax_val);
+        cudaFree(rk->d_resid); cudaFree(rk->d_x); cudaFree(rk->d_qkv);
+        cudaFree(rk->d_qn); cudaFree(rk->d_o); cudaFree(rk->d_y);
+        cudaFree(rk->d_shared); cudaFree(rk->d_gu); cudaFree(rk->d_act);
+        cudaFree(rk->d_router_logits); cudaFree(rk->d_pick); cudaFree(rk->d_wts);
+        cudaFree(rk->d_ea); cudaFree(rk->d_ey);
+        cudaFree(rk->d_offsets); cudaFree(rk->d_order);
+        cudaFree(rk->d_tile_exp); cudaFree(rk->d_tile_start);
+        cudaFree(rk->d_tile_len); cudaFree(rk->d_num_tiles);
+        cudaFree(rk->d_pm); cudaFree(rk->d_pl); cudaFree(rk->d_po);
+        cudaFree(rk->d_logits); cudaFree(rk->d_taps); cudaFree(rk->d_seq);
+        cudaFree(rk->d_sm70_xsc); cudaFree(rk->d_sm70_xinv);
+        cudaFree(rk->d_sm70_act_sc); cudaFree(rk->d_sm70_act_inv);
+        cudaFree(rk->d_sm70_xh2); cudaFree(rk->d_sm70_eah2);
+        if (rk->ev_fork) cudaEventDestroy(rk->ev_fork);
+        if (rk->ev_join) cudaEventDestroy(rk->ev_join);
+        if (rk->stream_aux) cudaStreamDestroy(rk->stream_aux);
+        if (rk->stream) cudaStreamDestroy(rk->stream);
+    }
+    cudaSetDevice(0);
+    for (int r = 0; r < 2; ++r) {
+        if (tp->h_buf[r]) cudaFreeHost(tp->h_buf[r]);
+        if (tp->h_flag[r]) cudaFreeHost(tp->h_flag[r]);
+    }
+    free(tp);
+    eng->tp2 = NULL;
+}
+
+static int tp2_init(flint_engine_t *eng, bool want_dflash) {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
+        fprintf(stderr, "[flint_tp2] ERROR: --tp 2 requires >= 2 visible CUDA devices (found %d)\n", ndev);
+        return -1;
+    }
+    flint_tp2_state_t *tp = (flint_tp2_state_t *)calloc(1, sizeof(flint_tp2_state_t));
+    if (!tp) return -1;
+    eng->tp2 = tp;
+
+    const flint_config_t *c = &eng->cfg;
+    tp->slot_stride = PREFILL_CHUNK * c->hidden;
+    const size_t hbuf_bytes = (size_t)4u * tp->slot_stride * sizeof(float);
+    const char *wc_env = getenv("FLINT_TP2_WC");
+    const unsigned int hbuf_flags = cudaHostAllocMapped | cudaHostAllocPortable
+        | ((wc_env && wc_env[0] == '1') ? cudaHostAllocWriteCombined : 0u);
+    for (int r = 0; r < 2; ++r) {
+        if (cudaHostAlloc(&tp->h_buf[r], hbuf_bytes, hbuf_flags) != cudaSuccess) return -1;
+        if (cudaHostAlloc(&tp->h_flag[r], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return -1;
+        *tp->h_flag[r] = 0u;
+    }
+
+    /* Compute sharded KV layout (half heads/kv_heads per GPU!) */
+    size_t off_bytes = 0;
+    const uint32_t kvh_local = c->kv_heads / 2u;
+    const size_t kvw_local = (size_t)kvh_local * c->head_dim;
+    auto align64 = [](size_t v) -> size_t { return (v + 63ULL) & ~63ULL; };
+    eng->swa_kv_bytes = 0;
+    eng->full_kv_bytes = 0;
+    for (uint32_t i = 0; i < c->layers; ++i) {
+        const bool is_swa = (c->is_sliding[i] != 0);
+        const size_t slots = is_swa ? (size_t)SWA_RING_SLOTS : (size_t)eng->max_context;
+        if (!is_swa && eng->kv_mode > 0) {
+            size_t k_bytes  = slots * (size_t)kvh_local * ((eng->kv_mode == 3) ? 64u : 128u);
+            size_t v_bytes  = slots * (size_t)kvh_local * ((eng->kv_mode == 1) ? 128u : 64u);
+            size_t ks_bytes = slots * (size_t)kvh_local * 8u;
+            size_t vs_bytes = slots * (size_t)kvh_local * 8u;
+            eng->layer_k_off[i]  = off_bytes; off_bytes = align64(off_bytes + k_bytes);
+            eng->layer_v_off[i]  = off_bytes; off_bytes = align64(off_bytes + v_bytes);
+            eng->layer_ks_off[i] = off_bytes; off_bytes = align64(off_bytes + ks_bytes);
+            eng->layer_vs_off[i] = off_bytes; off_bytes = align64(off_bytes + vs_bytes);
+            eng->full_kv_bytes += k_bytes + v_bytes + ks_bytes + vs_bytes;
+        } else {
+            size_t kv_bytes = slots * kvw_local * sizeof(uint16_t);
+            eng->layer_k_off[i]  = off_bytes; off_bytes = align64(off_bytes + kv_bytes);
+            eng->layer_v_off[i]  = off_bytes; off_bytes = align64(off_bytes + kv_bytes);
+            eng->layer_ks_off[i] = 0;
+            eng->layer_vs_off[i] = 0;
+            if (is_swa) eng->swa_kv_bytes += 2u * kv_bytes;
+            else eng->full_kv_bytes += 2u * kv_bytes;
+        }
+    }
+    eng->kv_bytes_per_seat = off_bytes;
+
+    for (int r = 0; r < 2; ++r) {
+        flint_tp2_rank_t *rk = &tp->r[r];
+        rk->dev = r;
+        rk->rank = (uint32_t)r;
+        rk->heads_local = c->heads / 2u;
+        rk->kv_heads_local = c->kv_heads / 2u;
+        rk->inter_local = c->intermediate / 2u;
+        rk->shared_inter_local = c->shared_intermediate / 2u;
+        rk->exp_base = (uint32_t)r * (c->experts / 2u);
+        rk->exp_count = c->experts / 2u;
+        rk->vocab_local = c->vocab / 2u;
+        rk->vocab_offset = (uint32_t)r * rk->vocab_local;
+
+        if (cudaSetDevice(rk->dev) != cudaSuccess) return -1;
+        init_flint_luts_for_current_device();
+        if (cudaStreamCreate(&rk->stream) != cudaSuccess) return -1;
+        if (cudaStreamCreateWithFlags(&rk->stream_aux, cudaStreamNonBlocking) != cudaSuccess) rk->stream_aux = NULL;
+        if (cudaEventCreateWithFlags(&rk->ev_fork, cudaEventDisableTiming) != cudaSuccess) rk->ev_fork = NULL;
+        if (cudaEventCreateWithFlags(&rk->ev_join, cudaEventDisableTiming) != cudaSuccess) rk->ev_join = NULL;
+
+        if (cudaHostGetDevicePointer(&rk->d_my_hbuf, tp->h_buf[r], 0) != cudaSuccess) return -1;
+        if (cudaHostGetDevicePointer(&rk->d_peer_hbuf, tp->h_buf[1 - r], 0) != cudaSuccess) return -1;
+        if (cudaHostGetDevicePointer((void **)&rk->d_my_flag, tp->h_flag[r], 0) != cudaSuccess) return -1;
+        if (cudaHostGetDevicePointer((void **)&rk->d_peer_flag, tp->h_flag[1 - r], 0) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_seq, sizeof(uint32_t)) != cudaSuccess) return -1;
+        cudaMemset(rk->d_seq, 0, sizeof(uint32_t));
+
+        /* Pass 0: size arena; Pass 1: upload sharded weights */
+        if (tp2_upload_or_size_rank(eng, rk, want_dflash, true) != 0) return -1;
+        if (cudaMalloc(&rk->weight_arena, rk->weight_arena_bytes) != cudaSuccess) {
+            fprintf(stderr, "[flint_tp2] rank %d cudaMalloc(%.2f GiB) failed\n",
+                    r, (double)rk->weight_arena_bytes / (double)(1ULL << 30));
+            return -1;
+        }
+        if (tp2_upload_or_size_rank(eng, rk, want_dflash, false) != 0) return -1;
+
+        /* Sharded KV cache per seat */
+        for (uint32_t s = 0u; s < eng->max_seats; ++s) {
+            if (cudaMalloc(&rk->seat_kv[s], eng->kv_bytes_per_seat) != cudaSuccess) return -1;
+        }
+        for (uint32_t i = 0u; i < c->layers; ++i) {
+            void *hk[FLINT_MAX_SEATS], *hv[FLINT_MAX_SEATS];
+            uint16_t *hks[FLINT_MAX_SEATS], *hvs[FLINT_MAX_SEATS];
+            for (uint32_t s = 0u; s < eng->max_seats; ++s) {
+                hk[s]  = rk->seat_kv[s] + eng->layer_k_off[i];
+                hv[s]  = rk->seat_kv[s] + eng->layer_v_off[i];
+                hks[s] = (uint16_t *)(rk->seat_kv[s] + eng->layer_ks_off[i]);
+                hvs[s] = (uint16_t *)(rk->seat_kv[s] + eng->layer_vs_off[i]);
+            }
+            if (cudaMalloc(&rk->d_seat_k_ptrs[i], eng->max_seats * sizeof(void *)) != cudaSuccess) return -1;
+            if (cudaMalloc(&rk->d_seat_v_ptrs[i], eng->max_seats * sizeof(void *)) != cudaSuccess) return -1;
+            cudaMemcpy(rk->d_seat_k_ptrs[i], hk, eng->max_seats * sizeof(void *), cudaMemcpyHostToDevice);
+            cudaMemcpy(rk->d_seat_v_ptrs[i], hv, eng->max_seats * sizeof(void *), cudaMemcpyHostToDevice);
+            if (!c->is_sliding[i] && eng->kv_mode > 0) {
+                if (cudaMalloc(&rk->d_seat_ks_ptrs[i], eng->max_seats * sizeof(uint16_t *)) != cudaSuccess) return -1;
+                if (cudaMalloc(&rk->d_seat_vs_ptrs[i], eng->max_seats * sizeof(uint16_t *)) != cudaSuccess) return -1;
+                cudaMemcpy(rk->d_seat_ks_ptrs[i], hks, eng->max_seats * sizeof(uint16_t *), cudaMemcpyHostToDevice);
+                cudaMemcpy(rk->d_seat_vs_ptrs[i], hvs, eng->max_seats * sizeof(uint16_t *), cudaMemcpyHostToDevice);
+            }
+        }
+
+        /* Per-rank scratch */
+        const size_t R = PREFILL_CHUNK;
+        const size_t SL = R * c->topk;
+        const size_t MT = rk->exp_count + (SL + 31u) / 32u + 32u;
+        const uint32_t q_dim_l = rk->heads_local * c->head_dim;
+        const uint32_t kv_dim_l = rk->kv_heads_local * c->head_dim;
+        if (cudaMalloc(&rk->d_ids, R * sizeof(uint32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_pos, FLINT_MAX_SEATS * sizeof(int32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_argmax, 16 * sizeof(uint32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_argmax_val, 16 * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_resid, R * c->hidden * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_x, R * c->hidden * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_qkv, R * (q_dim_l + 2u * kv_dim_l) * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_qn, R * q_dim_l * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_o, R * q_dim_l * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_y, R * c->hidden * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_shared, R * c->hidden * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_gu, R * 2u * rk->inter_local * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_act, R * rk->inter_local * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_router_logits, R * c->experts * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_pick, SL * sizeof(int32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_wts, SL * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_ea, SL * c->moe_intermediate * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_ey, SL * c->hidden * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_offsets, (rk->exp_count + 1u) * sizeof(int32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_order, SL * sizeof(int32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_tile_exp, MT * sizeof(int32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_tile_start, MT * sizeof(int32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_tile_len, MT * sizeof(int32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_num_tiles, sizeof(int32_t)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_pm, 16ULL * rk->heads_local * DECODE_SPLITS_FULL_MAX * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_pl, 16ULL * rk->heads_local * DECODE_SPLITS_FULL_MAX * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_po, 16ULL * rk->heads_local * DECODE_SPLITS_FULL_MAX * 128ULL * sizeof(float)) != cudaSuccess) return -1;
+        if (cudaMalloc(&rk->d_logits, 16ULL * rk->vocab_local * sizeof(float)) != cudaSuccess) return -1;
+        if (r == 0) {
+            if (cudaMalloc(&rk->d_taps, R * FLINT_NUM_TAPS * c->hidden * sizeof(float)) != cudaSuccess) return -1;
+        }
+        if (flint_is_sm70()) {
+            if (cudaMalloc(&rk->d_sm70_xsc, R * sizeof(float)) != cudaSuccess) return -1;
+            if (cudaMalloc(&rk->d_sm70_xinv, R * sizeof(float)) != cudaSuccess) return -1;
+            if (cudaMalloc(&rk->d_sm70_act_sc, SL * sizeof(float)) != cudaSuccess) return -1;
+            if (cudaMalloc(&rk->d_sm70_act_inv, SL * sizeof(float)) != cudaSuccess) return -1;
+            if (cudaMalloc(&rk->d_sm70_xh2, 16ULL * (c->hidden >> 1u) * sizeof(__half2)) != cudaSuccess) return -1;
+            if (cudaMalloc(&rk->d_sm70_eah2, 16ULL * c->topk * (c->moe_intermediate >> 1u) * sizeof(__half2)) != cudaSuccess) return -1;
+        }
+    }
+
+    /* Drop host mmap page cache after sharded upload */
+    uint32_t nshards = sioq_reader_shard_count(eng->core_reader);
+    for (uint32_t s = 0u; s < nshards; ++s) {
+        const void *base = NULL; uint64_t sz = 0;
+        if (sioq_reader_shard_mapping(eng->core_reader, s, &base, &sz) == SIOQ_OK && base) {
+            madvise((void *)base, (size_t)sz, MADV_DONTNEED);
+        }
+    }
+
+    /* Alias Rank 0 handles onto eng for Rank-0-only Flint-DFlash2! */
+    cudaSetDevice(0);
+    eng->stream = tp->r[0].stream;
+    eng->embed  = tp->r[0].embed;
+    eng->d_taps = tp->r[0].d_taps;
+    if (want_dflash) eng->lm_head = tp->r[0].lm_head_full;
+
+    fprintf(stderr, "[flint_tp2] Initialized TP2 across 2 GPUs | rank0=%.2f GiB, rank1=%.2f GiB | KV/seat/GPU=%.2f MiB\n",
+            (double)tp->r[0].weight_arena_bytes / (double)(1ULL << 30),
+            (double)tp->r[1].weight_arena_bytes / (double)(1ULL << 30),
+            (double)eng->kv_bytes_per_seat / (1024.0 * 1024.0));
+    return 0;
+}
+
+static void tp2_launch_linear_scaled(
+    flint_tp2_rank_t *rk,
+    const flint_linear_t *lin,
+    const float *X, float *Out,
+    uint32_t M, cudaStream_t st,
+    bool use_act_sc = false) {
+    if (flint_is_sm70() && M > 16u && lin->tier == 5u) {
+        float *sc  = use_act_sc ? rk->d_sm70_act_sc  : rk->d_sm70_xsc;
+        float *inv = use_act_sc ? rk->d_sm70_act_inv : rk->d_sm70_xinv;
+        if (sc && inv) {
+            k_flint_sm70_row_scale<<<M, 128, 0, st>>>(X, sc, inv, M, lin->cols);
+            launch_flint_linear_sm70_impl(lin, X, Out, M, st, sc, inv);
+            return;
+        }
+    }
+    launch_flint_linear(lin, X, Out, M, st);
+}
+
+static void tp2_encode_allreduce_add_norm(
+    flint_engine_t *eng, flint_tp2_rank_t *rk,
+    uint32_t M, const uint16_t *norm_w, float *out_x) {
+    const flint_config_t *c = &eng->cfg;
+    const uint32_t H = c->hidden;
+    cudaStream_t st = rk->stream;
+    const bool bf16 = eng->tp2_ar_bf16;
+    if (M <= 16u) {
+        if (bf16) {
+            k_flint_tp2_ar_add_norm_small<true><<<1, 256, 0, st>>>(
+                rk->d_resid, rk->d_y, norm_w, out_x,
+                rk->d_my_hbuf, rk->d_peer_hbuf, rk->d_my_flag, rk->d_peer_flag, rk->d_seq,
+                M, H, eng->tp2->slot_stride, c->eps, rk->rank);
+        } else {
+            k_flint_tp2_ar_add_norm_small<false><<<1, 256, 0, st>>>(
+                rk->d_resid, rk->d_y, norm_w, out_x,
+                rk->d_my_hbuf, rk->d_peer_hbuf, rk->d_my_flag, rk->d_peer_flag, rk->d_seq,
+                M, H, eng->tp2->slot_stride, c->eps, rk->rank);
+        }
+    } else {
+        const uint32_t n_floats = M * H;
+        uint32_t n_blocks = ((n_floats >> 2u) + 255u) / 256u;
+        if (n_blocks > 64u) n_blocks = 64u;
+        k_flint_tp2_ar_pre_wait<<<1, 1, 0, st>>>(rk->d_peer_flag, rk->d_seq);
+        if (bf16) {
+            k_flint_tp2_ar_write_large<true><<<M, 256, 0, st>>>(
+                rk->d_y, rk->d_my_hbuf, rk->d_seq, M, H, eng->tp2->slot_stride);
+        } else {
+            k_flint_tp2_ar_write_large<false><<<n_blocks, 256, 0, st>>>(
+                rk->d_y, rk->d_my_hbuf, rk->d_seq, M, H, eng->tp2->slot_stride);
+        }
+        k_flint_tp2_ar_post_signal<<<1, 1, 0, st>>>(rk->d_my_flag, rk->d_peer_flag, rk->d_seq);
+        if (bf16) {
+            k_flint_tp2_ar_add_norm_large<true><<<M, 256, 0, st>>>(
+                rk->d_resid, rk->d_y, rk->d_my_hbuf, rk->d_peer_hbuf, rk->d_seq, norm_w, out_x,
+                H, eng->tp2->slot_stride, c->eps, rk->rank);
+        } else {
+            k_flint_tp2_ar_add_norm_large<false><<<M, 256, 0, st>>>(
+                rk->d_resid, rk->d_y, rk->d_my_hbuf, rk->d_peer_hbuf, rk->d_seq, norm_w, out_x,
+                H, eng->tp2->slot_stride, c->eps, rk->rank);
+        }
+    }
+}
+
+static void tp2_encode_rank_embed(flint_engine_t *eng, flint_tp2_rank_t *rk, uint32_t M) {
+    const flint_config_t *c = &eng->cfg;
+    const uint32_t H = c->hidden;
+    k_flint_embed_bf16<<<dim3((H + 255u) / 256u, M), 256, 0, rk->stream>>>(rk->d_ids, rk->embed, rk->d_resid, M, H);
+    k_flint_rms_norm<<<M, 256, 0, rk->stream>>>(rk->d_resid, rk->layers[0].input_norm, rk->d_x, M, H, c->eps);
+}
+
+static void tp2_encode_rank_layer_attn(
+    flint_engine_t *eng, flint_tp2_rank_t *rk, uint32_t i,
+    uint32_t seat, bool multi_seat, uint32_t M, uint32_t prefill_pos) {
+    const flint_config_t *c = &eng->cfg;
+    const flint_layer_weights_t *L = &rk->layers[i];
+    cudaStream_t st = rk->stream;
+    const float scale = 1.0f / sqrtf((float)c->head_dim);
+    const uint32_t ring = c->is_sliding[i] ? SWA_RING_SLOTS : 0u;
+    const uint32_t window = c->is_sliding[i] ? c->window : 0u;
+    const bool use_fp8_kv = (!c->is_sliding[i] && eng->kv_mode > 0);
+    const uint32_t HL = rk->heads_local;
+    const uint32_t KVHL = rk->kv_heads_local;
+
+    tp2_launch_linear_scaled(rk, &L->qkv, rk->d_x, rk->d_qkv, M, st, false);
+    if (use_fp8_kv) {
+        uint8_t  *kc8 = multi_seat ? NULL : (rk->seat_kv[seat] + eng->layer_k_off[i]);
+        uint8_t  *vc8 = multi_seat ? NULL : (rk->seat_kv[seat] + eng->layer_v_off[i]);
+        uint16_t *ks  = multi_seat ? NULL : (uint16_t *)(rk->seat_kv[seat] + eng->layer_ks_off[i]);
+        uint16_t *vs  = multi_seat ? NULL : (uint16_t *)(rk->seat_kv[seat] + eng->layer_vs_off[i]);
+        uint8_t  *const *kc8_ptrs = multi_seat ? (uint8_t  *const *)rk->d_seat_k_ptrs[i] : NULL;
+        uint8_t  *const *vc8_ptrs = multi_seat ? (uint8_t  *const *)rk->d_seat_v_ptrs[i] : NULL;
+        uint16_t *const *ks_ptrs  = multi_seat ? (uint16_t *const *)rk->d_seat_ks_ptrs[i] : NULL;
+        uint16_t *const *vs_ptrs  = multi_seat ? (uint16_t *const *)rk->d_seat_vs_ptrs[i] : NULL;
+        const uint32_t stride_slots = eng->max_context;
+        const int km = eng->kv_mode;
+
+        k_flint_qk_prep_fp8<<<dim3(HL + KVHL, M), 32, 0, st>>>(
+            rk->d_qkv, L->q_norm, L->k_norm, rk->d_qn,
+            kc8, vc8, ks, vs, kc8_ptrs, vc8_ptrs, ks_ptrs, vs_ptrs, rk->d_pos,
+            M, HL, KVHL, c->head_dim, stride_slots, km, c->eps);
+
+        if (M <= 16u) {
+            const uint32_t nsplits = eng->decode_splits_full;
+            if (!multi_seat && M >= 2u && M <= 8u) {
+                if (km == 1) {
+                    if (M <= 4u)      k_flint_decode_attn_split_verify_fp8<4, 1><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                    else if (M <= 6u) k_flint_decode_attn_split_verify_fp8<6, 1><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                    else              k_flint_decode_attn_split_verify_fp8<8, 1><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                } else if (km == 2) {
+                    if (M <= 4u)      k_flint_decode_attn_split_verify_fp8<4, 2><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                    else if (M <= 6u) k_flint_decode_attn_split_verify_fp8<6, 2><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                    else              k_flint_decode_attn_split_verify_fp8<8, 2><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                } else {
+                    if (M <= 4u)      k_flint_decode_attn_split_verify_fp8<4, 3><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                    else if (M <= 6u) k_flint_decode_attn_split_verify_fp8<6, 3><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                    else              k_flint_decode_attn_split_verify_fp8<8, 3><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                }
+            } else if (!flint_is_sm70()) {
+                if (km == 1)      k_flint_decode_attn_split_tc<1><<<dim3(KVHL, M, nsplits), 128, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, kc8_ptrs, vc8_ptrs, ks_ptrs, vs_ptrs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                else if (km == 2) k_flint_decode_attn_split_tc<2><<<dim3(KVHL, M, nsplits), 128, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, kc8_ptrs, vc8_ptrs, ks_ptrs, vs_ptrs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+                else              k_flint_decode_attn_split_tc<3><<<dim3(KVHL, M, nsplits), 128, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, kc8_ptrs, vc8_ptrs, ks_ptrs, vs_ptrs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale);
+            } else {
+                if (km == 1)      k_flint_decode_attn_split_kv<1><<<dim3(KVHL, M, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, kc8_ptrs, vc8_ptrs, ks_ptrs, vs_ptrs, L->sinks, rk->d_pos, NULL, NULL, 0u, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale, eng->kv_lazy_thresh);
+                else if (km == 2) k_flint_decode_attn_split_kv<2><<<dim3(KVHL, M, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, kc8_ptrs, vc8_ptrs, ks_ptrs, vs_ptrs, L->sinks, rk->d_pos, NULL, NULL, 0u, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale, eng->kv_lazy_thresh);
+                else              k_flint_decode_attn_split_kv<3><<<dim3(KVHL, M, nsplits), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, kc8_ptrs, vc8_ptrs, ks_ptrs, vs_ptrs, L->sinks, rk->d_pos, NULL, NULL, 0u, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, stride_slots, nsplits, scale, eng->kv_lazy_thresh);
+            }
+            k_flint_decode_attn_merge<<<dim3(HL, M), 128, 0, st>>>(rk->d_pm, rk->d_pl, rk->d_po, L->sinks, rk->d_o, M, HL, nsplits, (km == 3) ? 1 : 0);
+        } else {
+            if (flint_is_sm70()) {
+                if (km == 1)      k_flint_sm70_prefill_flash_hmma884_q8<1><<<dim3((M + 7u) / 8u, KVHL), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, L->sinks, rk->d_o, M, prefill_pos, HL, KVHL, stride_slots, scale);
+                else if (km == 2) k_flint_sm70_prefill_flash_hmma884_q8<2><<<dim3((M + 7u) / 8u, KVHL), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, L->sinks, rk->d_o, M, prefill_pos, HL, KVHL, stride_slots, scale);
+                else {            k_flint_sm70_prefill_flash_hmma884_q8<3><<<dim3((M + 7u) / 8u, KVHL), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, L->sinks, rk->d_o, M, prefill_pos, HL, KVHL, stride_slots, scale);
+                                  k_flint_fwht128_rows<<<dim3(HL, M), 32, 0, st>>>(rk->d_o, M, HL); }
+            } else {
+                if (km == 1)      k_flint_prefill_flash_mma_fp8<1><<<dim3((M + 15u) / 16u, KVHL), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, L->sinks, rk->d_o, M, prefill_pos, HL, KVHL, stride_slots, scale);
+                else if (km == 2) k_flint_prefill_flash_mma_fp8<2><<<dim3((M + 15u) / 16u, KVHL), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, L->sinks, rk->d_o, M, prefill_pos, HL, KVHL, stride_slots, scale);
+                else {            k_flint_prefill_flash_mma_fp8<3><<<dim3((M + 15u) / 16u, KVHL), 256, 0, st>>>(rk->d_qn, kc8, vc8, ks, vs, L->sinks, rk->d_o, M, prefill_pos, HL, KVHL, stride_slots, scale);
+                                  k_flint_fwht128_rows<<<dim3(HL, M), 32, 0, st>>>(rk->d_o, M, HL); }
+            }
+        }
+    } else {
+        uint16_t *kc = multi_seat ? NULL : (uint16_t *)(rk->seat_kv[seat] + eng->layer_k_off[i]);
+        uint16_t *vc = multi_seat ? NULL : (uint16_t *)(rk->seat_kv[seat] + eng->layer_v_off[i]);
+        uint16_t *const *kc_ptrs = multi_seat ? (uint16_t *const *)rk->d_seat_k_ptrs[i] : NULL;
+        uint16_t *const *vc_ptrs = multi_seat ? (uint16_t *const *)rk->d_seat_v_ptrs[i] : NULL;
+
+        k_flint_qk_prep<<<dim3(HL + KVHL, M), 32, 0, st>>>(
+            rk->d_qkv, L->q_norm, L->k_norm, rk->d_qn,
+            kc, vc, kc_ptrs, vc_ptrs, rk->d_pos,
+            M, HL, KVHL, c->head_dim, ring, c->use_rope[i], c->eps, c->rope_theta);
+
+        if (M <= 16u) {
+            const uint32_t nsplits = c->is_sliding[i] ? DECODE_SPLITS_SWA : eng->decode_splits_full;
+            if (!multi_seat && M >= 2u && M <= 8u) {
+                if (M <= 4u)      k_flint_decode_attn_split_verify_bf16<4><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc, vc, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, ring, window, nsplits, scale);
+                else if (M <= 6u) k_flint_decode_attn_split_verify_bf16<6><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc, vc, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, ring, window, nsplits, scale);
+                else              k_flint_decode_attn_split_verify_bf16<8><<<dim3(KVHL, 1, nsplits), 256, 0, st>>>(rk->d_qn, kc, vc, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, ring, window, nsplits, scale);
+            } else {
+                k_flint_decode_attn_split<<<dim3(KVHL, M, nsplits), 256, 0, st>>>(rk->d_qn, kc, vc, kc_ptrs, vc_ptrs, rk->d_pos, rk->d_pm, rk->d_pl, rk->d_po, M, HL, KVHL, ring, window, nsplits, scale);
+            }
+            k_flint_decode_attn_merge<<<dim3(HL, M), 128, 0, st>>>(rk->d_pm, rk->d_pl, rk->d_po, L->sinks, rk->d_o, M, HL, nsplits);
+        } else {
+            if (flint_is_sm70()) {
+                k_flint_sm70_prefill_flash_hmma884_swa<<<dim3((M + 7u) / 8u, KVHL), 256, 0, st>>>(
+                    rk->d_qn, kc, vc, L->sinks, rk->d_o, M, prefill_pos, HL, KVHL, ring, window, scale);
+            } else {
+                k_flint_prefill_flash_mma<<<dim3((M + 15u) / 16u, KVHL), 256, 0, st>>>(
+                    rk->d_qn, kc, vc, L->sinks, rk->d_o, M, prefill_pos, HL, KVHL, ring, window, scale);
+            }
+        }
+    }
+
+    tp2_launch_linear_scaled(rk, &L->o_proj, rk->d_o, rk->d_y, M, st, true);
+    tp2_encode_allreduce_add_norm(eng, rk, M, L->post_norm, rk->d_x);
+}
+
+static void tp2_encode_rank_layer_mlp(
+    flint_engine_t *eng, flint_tp2_rank_t *rk, uint32_t i,
+    uint32_t M, bool collect_taps, int tap_idx) {
+    const flint_config_t *c = &eng->cfg;
+    const flint_layer_weights_t *L = &rk->layers[i];
+    cudaStream_t st = rk->stream;
+    const uint32_t H = c->hidden;
+    const uint16_t *next_in_norm = (i + 1u < c->layers) ? rk->layers[i + 1u].input_norm : NULL;
+    float *next_x = (i + 1u < c->layers) ? rk->d_x : NULL;
+
+    if (!c->is_moe[i]) {
+        tp2_launch_linear_scaled(rk, &L->dense_gu, rk->d_x, rk->d_gu, M, st, false);
+        k_flint_swiglu_gu<<<dim3((rk->inter_local + 255u) / 256u, M), 256, 0, st>>>(rk->d_gu, rk->d_act, M, rk->inter_local);
+        tp2_launch_linear_scaled(rk, &L->dense_down, rk->d_act, rk->d_y, M, st, true);
+        tp2_encode_allreduce_add_norm(eng, rk, M, next_in_norm, next_x);
+    } else {
+        cudaStream_t st_sh = st;
+        if (M <= 16u && rk->stream_aux) {
+            cudaEventRecord(rk->ev_fork, st);
+            cudaStreamWaitEvent(rk->stream_aux, rk->ev_fork, 0);
+            st_sh = rk->stream_aux;
+        }
+        tp2_launch_linear_scaled(rk, &L->shared_gu, rk->d_x, rk->d_gu, M, st_sh, false);
+        k_flint_swiglu_gu<<<dim3((rk->shared_inter_local + 255u) / 256u, M), 256, 0, st_sh>>>(rk->d_gu, rk->d_act, M, rk->shared_inter_local);
+        tp2_launch_linear_scaled(rk, &L->shared_down, rk->d_act, rk->d_shared, M, st_sh, true);
+
+        launch_flint_bf16_linear(rk->d_x, L->router, rk->d_router_logits, M, c->experts, H, st);
+        k_flint_route_pick<<<M, 32, 0, st>>>(rk->d_router_logits, rk->d_pick, rk->d_wts, M, c->experts, c->topk);
+
+        const uint32_t slots = M * c->topk;
+        const uint32_t MI = c->moe_intermediate; /* EP=2 proven +26 tok/s faster on TP2 decode! */
+        if (M == 1u) {
+            k_flint_sm70_moe_nvfp4_gu_m1<<<dim3((MI + 3u) / 4u, slots), 128, 0, st>>>(
+                rk->d_x, rk->d_pick,
+                (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
+                (const uint8_t *)L->exp_up.data, (const uint8_t *)L->exp_up.scales, (const float *)L->exp_up.aux,
+                rk->d_ea, MI, H, rk->exp_base, rk->exp_count);
+            k_flint_sm70_moe_nvfp4_down_m1<<<dim3((H + 15u) / 16u, slots), 256, 0, st>>>(
+                rk->d_ea, rk->d_pick,
+                (const uint8_t *)L->exp_down.data, (const uint8_t *)L->exp_down.scales, (const float *)L->exp_down.aux,
+                rk->d_ey, H, MI, rk->exp_base, rk->exp_count);
+        } else if (M <= 16u) {
+            const uint32_t max_tiles = slots;
+            k_flint_moe_build_tiles_fast_ep<<<1, 256, 0, st>>>(
+                rk->d_pick, rk->d_offsets, rk->d_order,
+                rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                slots, rk->exp_base, rk->exp_count);
+            if (flint_is_sm70()) {
+                k_flint_sm70_moe_nvfp4_grouped_gu_simt<<<dim3((MI + 15u) / 16u, max_tiles), 256, 0, st>>>(
+                    rk->d_x, rk->d_order,
+                    (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
+                    (const uint8_t *)L->exp_up.data, (const uint8_t *)L->exp_up.scales, (const float *)L->exp_up.aux,
+                    rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                    rk->d_ea, MI, H, c->topk);
+                k_flint_sm70_moe_nvfp4_grouped_down_simt<<<dim3((H + 31u) / 32u, max_tiles), 256, 0, st>>>(
+                    rk->d_ea,
+                    (const uint8_t *)L->exp_down.data, (const uint8_t *)L->exp_down.scales, (const float *)L->exp_down.aux,
+                    rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                    rk->d_order, rk->d_ey, H, MI);
+            } else {
+                k_flint_moe_nvfp4_grouped_gu_m16_regonly<<<dim3((MI + 63u) / 64u, max_tiles), 128, 0, st>>>(
+                    rk->d_x, rk->d_order,
+                    (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
+                    (const uint8_t *)L->exp_up.data, (const uint8_t *)L->exp_up.scales, (const float *)L->exp_up.aux,
+                    rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                    rk->d_ea, MI, H, c->topk);
+                k_flint_moe_nvfp4_grouped_down_m16_regonly<<<dim3((H + 63u) / 64u, max_tiles), 128, 0, st>>>(
+                    rk->d_ea,
+                    (const uint8_t *)L->exp_down.data, (const uint8_t *)L->exp_down.scales, (const float *)L->exp_down.aux,
+                    rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                    rk->d_order, rk->d_ey, H, MI);
+            }
+        } else {
+            const uint32_t max_tiles = rk->exp_count + (slots + 63u) / 64u;
+            k_flint_moe_build_tiles_ep<<<1, 256, 0, st>>>(
+                rk->d_pick, rk->d_offsets, rk->d_order,
+                rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                slots, rk->exp_base, rk->exp_count, 64);
+            if (flint_is_sm70()) {
+                k_flint_sm70_moe_nvfp4_grouped_gu_wmma<64, 8><<<dim3((MI + 63u) / 64u, max_tiles), 256, 0, st>>>(
+                    rk->d_x, rk->d_order,
+                    (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
+                    (const uint8_t *)L->exp_up.data, (const uint8_t *)L->exp_up.scales, (const float *)L->exp_up.aux,
+                    rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                    rk->d_ea, MI, H, c->topk,
+                    rk->d_sm70_xsc, rk->d_sm70_xinv);
+                k_flint_sm70_row_scale<<<slots, 128, 0, st>>>(
+                    rk->d_ea, rk->d_sm70_act_sc, rk->d_sm70_act_inv, slots, MI);
+                k_flint_sm70_moe_nvfp4_grouped_down_wmma<64, 8, 128u><<<dim3((H + 127u) / 128u, max_tiles), 256, 0, st>>>(
+                    rk->d_ea,
+                    (const uint8_t *)L->exp_down.data, (const uint8_t *)L->exp_down.scales, (const float *)L->exp_down.aux,
+                    rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                    rk->d_order, rk->d_ey, H, MI,
+                    rk->d_sm70_act_sc, rk->d_sm70_act_inv);
+            } else {
+                k_flint_moe_nvfp4_grouped_m64_bf16_gu<<<dim3((MI + 63u) / 64u, max_tiles), 128, 0, st>>>(
+                    rk->d_x, rk->d_order,
+                    (const uint8_t *)L->exp_gate.data, (const uint8_t *)L->exp_gate.scales, (const float *)L->exp_gate.aux,
+                    (const uint8_t *)L->exp_up.data, (const uint8_t *)L->exp_up.scales, (const float *)L->exp_up.aux,
+                    rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                    rk->d_ea, MI, H, c->topk);
+                k_flint_moe_nvfp4_grouped_m64_bf16_down<<<dim3((H + 63u) / 64u, max_tiles), 128, 0, st>>>(
+                    rk->d_ea,
+                    (const uint8_t *)L->exp_down.data, (const uint8_t *)L->exp_down.scales, (const float *)L->exp_down.aux,
+                    rk->d_tile_exp, rk->d_tile_start, rk->d_tile_len, rk->d_num_tiles,
+                    rk->d_order, rk->d_ey, H, MI);
+            }
+        }
+
+        if (st_sh != st) {
+            cudaEventRecord(rk->ev_join, st_sh);
+            cudaStreamWaitEvent(st, rk->ev_join, 0);
+        }
+
+        if (M <= 16u && c->topk <= 8u) {
+            if (eng->tp2_ar_bf16) {
+                k_flint_tp2_moe_ar_add_norm_small<true><<<1, 256, 0, st>>>(
+                    rk->d_resid, rk->d_ey, rk->d_pick, rk->d_wts, rk->d_shared,
+                    next_in_norm, next_x,
+                    rk->d_my_hbuf, rk->d_peer_hbuf, rk->d_my_flag, rk->d_peer_flag, rk->d_seq,
+                    M, H, c->topk, rk->exp_base, rk->exp_count,
+                    eng->tp2->slot_stride, c->eps, rk->rank);
+            } else {
+                k_flint_tp2_moe_ar_add_norm_small<false><<<1, 256, 0, st>>>(
+                    rk->d_resid, rk->d_ey, rk->d_pick, rk->d_wts, rk->d_shared,
+                    next_in_norm, next_x,
+                    rk->d_my_hbuf, rk->d_peer_hbuf, rk->d_my_flag, rk->d_peer_flag, rk->d_seq,
+                    M, H, c->topk, rk->exp_base, rk->exp_count,
+                    eng->tp2->slot_stride, c->eps, rk->rank);
+            }
+        } else {
+            k_flint_tp2_moe_reduce_local<<<dim3((H + 255u) / 256u, M), 256, 0, st>>>(
+                rk->d_ey, rk->d_pick, rk->d_wts, rk->d_shared, rk->d_y,
+                M, H, c->topk, rk->exp_base, rk->exp_count);
+            tp2_encode_allreduce_add_norm(eng, rk, M, next_in_norm, next_x);
+        }
+    }
+
+    if (collect_taps && rk->rank == 0u && tap_idx >= 0) {
+        k_flint_tap_copy<<<dim3((H + 255u) / 256u, M), 256, 0, st>>>(
+            rk->d_resid, rk->d_taps, M, H, (uint32_t)tap_idx);
+    }
+}
+
+static void tp2_encode_rank_head(
+    flint_engine_t *eng, flint_tp2_rank_t *rk,
+    uint32_t M, bool compute_all_logits, bool do_argmax) {
+    const flint_config_t *c = &eng->cfg;
+    const uint32_t H = c->hidden;
+    cudaStream_t st = rk->stream;
+    if (compute_all_logits) {
+        k_flint_rms_norm<<<M, 256, 0, st>>>(rk->d_resid, rk->final_norm, rk->d_x, M, H, c->eps);
+        launch_flint_linear(&rk->lm_head, rk->d_x, rk->d_logits, M, st);
+        if (do_argmax) {
+            k_flint_argmax_f32_val<<<M, 1024, 0, st>>>(rk->d_logits, rk->d_argmax, rk->d_argmax_val, rk->vocab_local, rk->vocab_offset);
+        }
+    } else {
+        k_flint_rms_norm<<<1, 256, 0, st>>>(rk->d_resid + (size_t)(M - 1u) * H, rk->final_norm, rk->d_x, 1, H, c->eps);
+        launch_flint_linear(&rk->lm_head, rk->d_x, rk->d_logits, 1, st);
+        if (do_argmax) {
+            k_flint_argmax_f32_val<<<1, 1024, 0, st>>>(rk->d_logits, rk->d_argmax, rk->d_argmax_val, rk->vocab_local, rk->vocab_offset);
+        }
+    }
+}
+
+static void tp2_encode_rank_full(
+    flint_engine_t *eng, flint_tp2_rank_t *rk,
+    uint32_t seat, bool multi_seat, uint32_t M, uint32_t prefill_pos,
+    bool collect_taps, bool compute_all_logits, bool do_argmax) {
+    tp2_encode_rank_embed(eng, rk, M);
+    uint32_t next_tap = 0u;
+    for (uint32_t i = 0u; i < eng->cfg.layers; ++i) {
+        int tidx = -1;
+        if (collect_taps && next_tap < FLINT_NUM_TAPS && i == FLINT_TAP_IDS[next_tap]) {
+            tidx = (int)next_tap++;
+        }
+        tp2_encode_rank_layer_attn(eng, rk, i, seat, multi_seat, M, prefill_pos);
+        tp2_encode_rank_layer_mlp(eng, rk, i, M, collect_taps, tidx);
+    }
+    tp2_encode_rank_head(eng, rk, M, compute_all_logits, do_argmax);
+}
+
+/* Lockstep 1-layer-at-a-time eager TP2 execution (deadlock-free for arbitrarily large M!) */
+static void tp2_encode_eager_lockstep(
+    flint_engine_t *eng,
+    uint32_t seat, bool multi_seat, uint32_t M, uint32_t prefill_pos,
+    bool collect_taps, bool compute_all_logits, bool do_argmax) {
+    flint_tp2_state_t *tp = eng->tp2;
+    cudaSetDevice(0); tp2_encode_rank_embed(eng, &tp->r[0], M);
+    cudaSetDevice(1); tp2_encode_rank_embed(eng, &tp->r[1], M);
+    uint32_t next_tap = 0u;
+    for (uint32_t i = 0u; i < eng->cfg.layers; ++i) {
+        int tidx = -1;
+        if (collect_taps && next_tap < FLINT_NUM_TAPS && i == FLINT_TAP_IDS[next_tap]) {
+            tidx = (int)next_tap++;
+        }
+        cudaSetDevice(0); tp2_encode_rank_layer_attn(eng, &tp->r[0], i, seat, multi_seat, M, prefill_pos);
+        cudaSetDevice(1); tp2_encode_rank_layer_attn(eng, &tp->r[1], i, seat, multi_seat, M, prefill_pos);
+        cudaSetDevice(0); tp2_encode_rank_layer_mlp(eng, &tp->r[0], i, M, collect_taps, tidx);
+        cudaSetDevice(1); tp2_encode_rank_layer_mlp(eng, &tp->r[1], i, M, false, -1);
+    }
+    cudaSetDevice(0); tp2_encode_rank_head(eng, &tp->r[0], M, compute_all_logits, do_argmax);
+    cudaSetDevice(1); tp2_encode_rank_head(eng, &tp->r[1], M, compute_all_logits, do_argmax);
+    cudaSetDevice(0);
+}
+
+static int tp2_copy_inputs(flint_engine_t *eng, const uint32_t *ids, uint32_t n_ids,
+                           const int32_t *pos, uint32_t n_pos) {
+    flint_tp2_state_t *tp = eng->tp2;
+    for (int r = 0; r < 2; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        CUDA_CHECK(cudaMemcpyAsync(tp->r[r].d_ids, ids, n_ids * sizeof(uint32_t), cudaMemcpyHostToDevice, tp->r[r].stream));
+        CUDA_CHECK(cudaMemcpyAsync(tp->r[r].d_pos, pos, n_pos * sizeof(int32_t), cudaMemcpyHostToDevice, tp->r[r].stream));
+    }
+    cudaSetDevice(0);
+    return 0;
+}
+
+static int tp2_sync_and_read_argmax(flint_engine_t *eng, uint32_t n_rows, uint32_t *out_ids, float *out_logits) {
+    flint_tp2_state_t *tp = eng->tp2;
+    uint32_t ids[2][16];
+    float vals[2][16];
+    for (int r = 0; r < 2; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        if (out_ids && n_rows > 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(ids[r], tp->r[r].d_argmax, n_rows * sizeof(uint32_t), cudaMemcpyDeviceToHost, tp->r[r].stream));
+            CUDA_CHECK(cudaMemcpyAsync(vals[r], tp->r[r].d_argmax_val, n_rows * sizeof(float), cudaMemcpyDeviceToHost, tp->r[r].stream));
+        }
+        if (out_logits) {
+            CUDA_CHECK(cudaMemcpyAsync(out_logits + tp->r[r].vocab_offset, tp->r[r].d_logits,
+                                       (size_t)tp->r[r].vocab_local * sizeof(float),
+                                       cudaMemcpyDeviceToHost, tp->r[r].stream));
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        CUDA_CHECK(cudaStreamSynchronize(tp->r[r].stream));
+    }
+    cudaSetDevice(0);
+    if (out_ids) {
+        for (uint32_t m = 0u; m < n_rows; ++m) {
+            out_ids[m] = (vals[0][m] > vals[1][m] || (vals[0][m] == vals[1][m] && ids[0][m] < ids[1][m]))
+                             ? ids[0][m] : ids[1][m];
+        }
+    }
+    return 0;
+}
+
+/* =========================================================================
  * Engine Create / Destroy / Public API
  * ========================================================================= */
 
@@ -2330,23 +3579,45 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
                                     uint32_t max_context,
                                     uint32_t max_seats,
                                     int use_graphs) {
+    const char *tp_env = getenv("FLINT_TP");
+    uint32_t tp_size = (tp_env && atoi(tp_env) == 2) ? 2u : 1u;
+    return flint_engine_create_tp(sioq_dir, dflash_dir, max_context, max_seats, use_graphs, tp_size);
+}
+
+flint_engine_t *flint_engine_create_tp(const char *sioq_dir,
+                                       const char *dflash_dir,
+                                       uint32_t max_context,
+                                       uint32_t max_seats,
+                                       int use_graphs,
+                                       uint32_t tp_size) {
     double t0 = now_sec();
     flint_engine_t *eng = (flint_engine_t *)calloc(1, sizeof(flint_engine_t));
     if (!eng) return NULL;
 
     init_flint_default_config(&eng->cfg);
+    eng->tp_size = (tp_size == 2u) ? 2u : 1u;
     eng->max_context = (max_context > 0 && max_context <= 262144u) ? max_context : 32768u;
     eng->max_seats = (max_seats > 0 && max_seats <= FLINT_MAX_SEATS) ? max_seats : 1u;
     eng->use_graphs = (use_graphs != 0);
 
+    cudaSetDevice(0);
     init_flint_luts();
-    if (cudaStreamCreate(&eng->stream) != cudaSuccess) { free(eng); return NULL; }
-    if (cudaStreamCreateWithFlags(&eng->stream_aux, cudaStreamNonBlocking) != cudaSuccess) { eng->stream_aux = NULL; }
-    if (cudaEventCreateWithFlags(&eng->ev_fork, cudaEventDisableTiming) != cudaSuccess) { eng->ev_fork = NULL; }
-    if (cudaEventCreateWithFlags(&eng->ev_join, cudaEventDisableTiming) != cudaSuccess) { eng->ev_join = NULL; }
+    if (eng->tp_size == 1u) {
+        if (cudaStreamCreate(&eng->stream) != cudaSuccess) { free(eng); return NULL; }
+        if (cudaStreamCreateWithFlags(&eng->stream_aux, cudaStreamNonBlocking) != cudaSuccess) { eng->stream_aux = NULL; }
+        if (cudaEventCreateWithFlags(&eng->ev_fork, cudaEventDisableTiming) != cudaSuccess) { eng->ev_fork = NULL; }
+        if (cudaEventCreateWithFlags(&eng->ev_join, cudaEventDisableTiming) != cudaSuccess) { eng->ev_join = NULL; }
+    }
 
     const char *zc_env = getenv("FLINT_MMAP_ZERO_COPY");
-    eng->zero_copy_mmap = (zc_env && strcmp(zc_env, "1") == 0);
+#ifndef FLINT_NO_SM12X_READER
+    eng->zero_copy_mmap = (eng->tp_size == 1u) && (zc_env && strcmp(zc_env, "1") == 0);
+#else
+    (void)zc_env;
+    eng->zero_copy_mmap = false;
+#endif
+    const char *ar_bf16_env = getenv("FLINT_TP2_AR_BF16");
+    eng->tp2_ar_bf16 = !(ar_bf16_env && strcmp(ar_bf16_env, "0") == 0);
     const char *vm_env = getenv("FLINT_DFLASH_VERIFY_M");
     const char *avm_env = getenv("FLINT_DFLASH_ADAPTIVE_VM");
     eng->dflash_verify_m = 5u;
@@ -2362,13 +3633,44 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
         eng->dflash_adaptive_vm = (strcmp(avm_env, "0") != 0);
     }
 
+    /* KV / prefill / decode split settings (needed before TP2 init!) */
+    {
+        const char *kv_fp8_env = getenv("FLINT_KV_FP8");
+        eng->kv_fp8_global = !(kv_fp8_env && strcmp(kv_fp8_env, "0") == 0);
+        eng->kv_mode = eng->kv_fp8_global ? 1 : 0;
+        const char *kv_mode_env = getenv("FLINT_KV_MODE");
+        if (kv_mode_env) {
+            int km = atoi(kv_mode_env);
+            if (km >= 0 && km <= 3) eng->kv_mode = km;
+            eng->kv_fp8_global = (eng->kv_mode > 0);
+        }
+        eng->kv_lazy_thresh = flint_is_sm70() ? -1e30f : -32.0f;
+        const char *lz_env = getenv("FLINT_KV_LAZY_THRESH");
+        if (lz_env) eng->kv_lazy_thresh = strtof(lz_env, NULL);
+
+        eng->quest_topk = 0u;
+        const char *qt_env = getenv("FLINT_KV_QUEST_TOPK");
+        if (qt_env && atoi(qt_env) > 0 && eng->kv_mode > 0 && eng->tp_size == 1u) eng->quest_topk = (uint32_t)atoi(qt_env);
+
+        const char *pm_env = getenv("FLINT_PREFILL_MODE");
+        eng->prefill_mode = (flint_is_sm70() || eng->tp_size > 1u) ? 0 : (pm_env ? atoi(pm_env) : 0);
+        eng->decode_splits_full = (eng->max_context >= 65536u) ? 72u : 24u;
+        const char *ds_env = getenv("FLINT_DECODE_SPLITS_FULL");
+        if (ds_env) {
+            int ds = atoi(ds_env);
+            if (ds >= 8 && ds <= (int)DECODE_SPLITS_FULL_MAX) eng->decode_splits_full = (uint32_t)ds;
+        }
+    }
+
     if (eng->zero_copy_mmap) {
+#ifndef FLINT_NO_SM12X_READER
         sioq_status_t st = sioq_sm12x_reader_open(sioq_dir, &eng->reader);
         if (st != SIOQ_OK) {
             fprintf(stderr, "[flint_sioq] sioq_sm12x_reader_open(%s) failed: %d\n", sioq_dir, (int)st);
             flint_engine_destroy(eng);
             return NULL;
         }
+#endif
     } else {
         sioq_status_t st = sioq_reader_open(sioq_dir, &eng->core_reader);
         if (st != SIOQ_OK) {
@@ -2376,13 +3678,27 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
             flint_engine_destroy(eng);
             return NULL;
         }
+        sioq_layout_abi_t abi = sioq_reader_layout_abi(eng->core_reader);
+        if (abi != SIOQ_ABI_NV_SM12X && abi != SIOQ_ABI_NV_SM70 &&
+            abi != SIOQ_ABI_NV_SM8X && abi != SIOQ_ABI_NV_SM100) {
+            fprintf(stderr, "[flint_sioq] unsupported CUDA layout_abi=%u in %s\n", (unsigned)abi, sioq_dir);
+            flint_engine_destroy(eng);
+            return NULL;
+        }
+        if (eng->tp_size == 2u) {
+            if (tp2_init(eng, dflash_dir && dflash_dir[0]) != 0) {
+                flint_engine_destroy(eng);
+                return NULL;
+            }
+            goto after_tp1_alloc;
+        }
         eng->shard_count = sioq_reader_shard_count(eng->core_reader);
         for (uint32_t s = 0; s < eng->shard_count; ++s) {
             const void *base = NULL;
             uint64_t sz = 0;
             if (sioq_reader_shard_mapping(eng->core_reader, s, &base, &sz) != SIOQ_OK || !base) { flint_engine_destroy(eng); return NULL; }
             if (cudaMalloc(&eng->shard_dev[s], (size_t)sz) != cudaSuccess) { flint_engine_destroy(eng); return NULL; }
-            /* Stream 64 MiB chunks from mmap into GPU-local LPDDR5X & drop OS page cache immediately */
+            /* Stream 64 MiB chunks from mmap into GPU-local VRAM & drop OS page cache immediately */
             const size_t CHUNK = 64ULL << 20;
             for (size_t off = 0; off < (size_t)sz; off += CHUNK) {
                 size_t len = ((size_t)sz - off < CHUNK) ? ((size_t)sz - off) : CHUNK;
@@ -2395,6 +3711,7 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
         }
     }
 
+    {
     const flint_config_t *c = &eng->cfg;
     if (bind_sioq_bf16(eng, "model.embed_tokens.weight", &eng->embed) != 0 ||
         bind_sioq_bf16(eng, "model.norm.weight", &eng->final_norm) != 0 ||
@@ -2445,31 +3762,6 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
     }
 
     {
-        const char *kv_fp8_env = getenv("FLINT_KV_FP8");
-        eng->kv_fp8_global = !(kv_fp8_env && strcmp(kv_fp8_env, "0") == 0);
-        eng->kv_mode = eng->kv_fp8_global ? 1 : 0;
-        const char *kv_mode_env = getenv("FLINT_KV_MODE");
-        if (kv_mode_env) {
-            int km = atoi(kv_mode_env);
-            if (km >= 0 && km <= 3) eng->kv_mode = km;
-            eng->kv_fp8_global = (eng->kv_mode > 0);
-        }
-        eng->kv_lazy_thresh = -32.0f; /* Exact sink-floor lazy-V threshold (2^-32 = 2.3e-10) */
-        const char *lz_env = getenv("FLINT_KV_LAZY_THRESH");
-        if (lz_env) eng->kv_lazy_thresh = strtof(lz_env, NULL);
-
-        eng->quest_topk = 0u; /* Strictly opt-in (default OFF) */
-        const char *qt_env = getenv("FLINT_KV_QUEST_TOPK");
-        if (qt_env && atoi(qt_env) > 0 && eng->kv_mode > 0) eng->quest_topk = (uint32_t)atoi(qt_env);
-
-        const char *pm_env = getenv("FLINT_PREFILL_MODE");
-        eng->prefill_mode = pm_env ? atoi(pm_env) : 0;
-        eng->decode_splits_full = (eng->max_context >= 65536u) ? 72u : 24u;
-        const char *ds_env = getenv("FLINT_DECODE_SPLITS_FULL");
-        if (ds_env) {
-            int ds = atoi(ds_env);
-            if (ds >= 8 && ds <= (int)DECODE_SPLITS_FULL_MAX) eng->decode_splits_full = (uint32_t)ds;
-        }
         size_t off_bytes = 0;
         const size_t kvw = (size_t)c->kv_heads * c->head_dim;
         auto align64 = [](size_t v) -> size_t { return (v + 63ULL) & ~63ULL; };
@@ -2478,13 +3770,9 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
             const bool is_swa = (c->is_sliding[i] != 0);
             const size_t slots = is_swa ? (size_t)SWA_RING_SLOTS : (size_t)eng->max_context;
             if (!is_swa && eng->kv_mode > 0) {
-                /* Head-Major [kv_heads, slots, ...]:
-                 *   mode 1 (Q8_g32/Q8_g32):   K=128B+8B, V=128B+8B -> 3.72 GiB @ 256K
-                 *   mode 2 (Q8_g32/FP4_b16):  K=128B+8B, V=64B+8B  -> 2.98 GiB @ 256K
-                 *   mode 3 (FWHT FP4/FP4):    K=64B+8B,  V=64B+8B  -> 2.06 GiB @ 256K */
                 size_t k_bytes  = slots * (size_t)c->kv_heads * ((eng->kv_mode == 3) ? 64u : 128u);
                 size_t v_bytes  = slots * (size_t)c->kv_heads * ((eng->kv_mode == 1) ? 128u : 64u);
-                size_t ks_bytes = slots * (size_t)c->kv_heads * 8u; /* 4xFP16 or 8xUE4M3 = 8B */
+                size_t ks_bytes = slots * (size_t)c->kv_heads * 8u;
                 size_t vs_bytes = slots * (size_t)c->kv_heads * 8u;
                 eng->layer_k_off[i]  = off_bytes; off_bytes = align64(off_bytes + k_bytes);
                 eng->layer_v_off[i]  = off_bytes; off_bytes = align64(off_bytes + v_bytes);
@@ -2566,19 +3854,21 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
         if (cudaMalloc(&eng->d_router_logits, R * c->experts * sizeof(float)) != cudaSuccess) goto fail;
         if (cudaMalloc(&eng->d_pick, SL * sizeof(int32_t)) != cudaSuccess) goto fail;
         if (cudaMalloc(&eng->d_wts, SL * sizeof(float)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_xs, SL * c->hidden * sizeof(float)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_eg, SL * c->moe_intermediate * sizeof(float)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_eu, SL * c->moe_intermediate * sizeof(float)) != cudaSuccess) goto fail;
+        if (!flint_is_sm70()) {
+            if (cudaMalloc(&eng->d_xs, SL * c->hidden * sizeof(float)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_eg, SL * c->moe_intermediate * sizeof(float)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_eu, SL * c->moe_intermediate * sizeof(float)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_act_codes, R * c->intermediate) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_act_scales, R * (c->intermediate >> 4u)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_act_row_sc, R * (c->intermediate >> 6u) * sizeof(float)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_xs_codes, SL * (c->hidden >> 1u)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_xs_scales, SL * (c->hidden >> 4u)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_ea_codes, SL * c->moe_intermediate) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_ea_scales, SL * (c->moe_intermediate >> 4u)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_ea_row_sc, SL * (c->moe_intermediate >> 6u) * sizeof(float)) != cudaSuccess) goto fail;
+        }
         if (cudaMalloc(&eng->d_ea, SL * c->moe_intermediate * sizeof(float)) != cudaSuccess) goto fail;
         if (cudaMalloc(&eng->d_ey, SL * c->hidden * sizeof(float)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_act_codes, R * c->intermediate) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_act_scales, R * (c->intermediate >> 4u)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_act_row_sc, R * (c->intermediate >> 6u) * sizeof(float)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_xs_codes, SL * (c->hidden >> 1u)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_xs_scales, SL * (c->hidden >> 4u)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_ea_codes, SL * c->moe_intermediate) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_ea_scales, SL * (c->moe_intermediate >> 4u)) != cudaSuccess) goto fail;
-        if (cudaMalloc(&eng->d_ea_row_sc, SL * (c->moe_intermediate >> 6u) * sizeof(float)) != cudaSuccess) goto fail;
         if (cudaMalloc(&eng->d_offsets, (c->experts + 1u) * sizeof(int32_t)) != cudaSuccess) goto fail;
         if (cudaMalloc(&eng->d_order, SL * sizeof(int32_t)) != cudaSuccess) goto fail;
         if (cudaMalloc(&eng->d_tile_exp, MT * sizeof(int32_t)) != cudaSuccess) goto fail;
@@ -2590,9 +3880,20 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
         if (cudaMalloc(&eng->d_po, 16ULL * c->heads * DECODE_SPLITS_FULL_MAX * 128ULL * sizeof(float)) != cudaSuccess) goto fail;
         if (cudaMalloc(&eng->d_logits, 16ULL * c->vocab * sizeof(float)) != cudaSuccess) goto fail;
         if (cudaMalloc(&eng->d_taps, R * FLINT_NUM_TAPS * c->hidden * sizeof(float)) != cudaSuccess) goto fail;
+        if (flint_is_sm70()) {
+            if (cudaMalloc(&eng->d_sm70_xsc, R * sizeof(float)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_sm70_xinv, R * sizeof(float)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_sm70_act_sc, SL * sizeof(float)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_sm70_act_inv, SL * sizeof(float)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_sm70_xh2, 16ULL * (c->hidden >> 1u) * sizeof(__half2)) != cudaSuccess) goto fail;
+            if (cudaMalloc(&eng->d_sm70_eah2, 16ULL * c->topk * (c->moe_intermediate >> 1u) * sizeof(__half2)) != cudaSuccess) goto fail;
+        }
+    }
     }
 
+after_tp1_alloc:
     if (dflash_dir && dflash_dir[0]) {
+        cudaSetDevice(0);
         if (dflash_init(eng, dflash_dir, sioq_dir) != 0) goto fail;
     } else {
         grammar_init(&eng->df.gram);
@@ -2601,7 +3902,8 @@ flint_engine_t *flint_engine_create(const char *sioq_dir,
     /* Initialize .sioq-kv 5-part identity hashes + persistent io_uring & GPU xfer descriptor buffer */
     eng->uring_fd = -1;
     {
-        const sioq_reader_t *cr = eng->zero_copy_mmap ? sioq_sm12x_reader_core(eng->reader) : eng->core_reader;
+        const flint_config_t *c = &eng->cfg;
+        const sioq_reader_t *cr = flint_get_core_reader(eng);
         if (!cr || !sioq_reader_weights_sha256(cr, eng->kv_weights_sha256)) {
             memset(eng->kv_weights_sha256, 0, 32);
         }
@@ -2718,7 +4020,15 @@ void flint_engine_destroy(flint_engine_t *eng) {
     cudaFree(eng->d_order); cudaFree(eng->d_tile_exp); cudaFree(eng->d_tile_start);
     cudaFree(eng->d_tile_len); cudaFree(eng->d_num_tiles);
     cudaFree(eng->d_pm); cudaFree(eng->d_pl); cudaFree(eng->d_po);
+    if (eng->tp_size == 2u) {
+        /* Clear aliases to tp2->r[0] before destroying tp2 so we never double-free */
+        eng->stream = NULL;
+        eng->d_taps = NULL;
+    }
     cudaFree(eng->d_logits); cudaFree(eng->d_taps);
+    cudaFree(eng->d_sm70_xsc); cudaFree(eng->d_sm70_xinv);
+    cudaFree(eng->d_sm70_act_sc); cudaFree(eng->d_sm70_act_inv);
+    cudaFree(eng->d_sm70_xh2); cudaFree(eng->d_sm70_eah2);
 
     if (eng->df.dev_weights) cudaFree(eng->df.dev_weights);
     cudaFree(eng->df.d_draft_lm_codes); cudaFree(eng->df.d_draft_lm_scales);
@@ -2744,11 +4054,14 @@ void flint_engine_destroy(flint_engine_t *eng) {
         eng->df.sioq_file_mapped = NULL;
     }
 
+    tp2_destroy(eng);
     for (uint32_t s = 0; s < eng->shard_count; ++s) {
         if (eng->shard_dev[s]) cudaFree(eng->shard_dev[s]);
     }
     if (eng->core_reader) sioq_reader_close(eng->core_reader);
+#ifndef FLINT_NO_SM12X_READER
     if (eng->reader) sioq_sm12x_reader_close(eng->reader);
+#endif
     if (eng->ev_fork) cudaEventDestroy(eng->ev_fork);
     if (eng->ev_join) cudaEventDestroy(eng->ev_join);
     if (eng->stream_aux) cudaStreamDestroy(eng->stream_aux);
@@ -2808,20 +4121,30 @@ int flint_engine_prefill(flint_engine_t *eng, uint32_t seat,
         bool want_taps = (collect_taps != 0) && eng->df.enabled && (start_pos + chunk > df_win_start);
         bool is_last = (done + chunk == n_tokens);
 
-        CUDA_CHECK(cudaMemcpyAsync(eng->d_ids, tokens + done, chunk * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
-        CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, &h_pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+        if (eng->tp_size == 2u) {
+            if (tp2_copy_inputs(eng, tokens + done, chunk, &h_pos, 1u) != 0) return -1;
+            tp2_encode_eager_lockstep(eng, seat, false, chunk, start_pos, want_taps, false, is_last);
+            if (want_taps) dflash_absorb(eng, seat, eng->d_taps, chunk, start_pos);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_ids, tokens + done, chunk * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, &h_pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
 
-        encode_flint_forward(eng, seat, false, chunk, start_pos, want_taps, false, is_last);
-        if (want_taps) dflash_absorb(eng, seat, eng->d_taps, chunk, start_pos);
+            encode_flint_forward(eng, seat, false, chunk, start_pos, want_taps, false, is_last);
+            if (want_taps) dflash_absorb(eng, seat, eng->d_taps, chunk, start_pos);
+        }
         eng->seat_len[seat] += chunk;
         done += chunk;
     }
 
-    if (out_logits) {
-        CUDA_CHECK(cudaMemcpyAsync(out_logits, eng->d_logits, (size_t)eng->cfg.vocab * sizeof(float),
-                                   cudaMemcpyDeviceToHost, eng->stream));
+    if (eng->tp_size == 2u) {
+        if (tp2_sync_and_read_argmax(eng, 0u, NULL, out_logits) != 0) return -1;
+    } else {
+        if (out_logits) {
+            CUDA_CHECK(cudaMemcpyAsync(out_logits, eng->d_logits, (size_t)eng->cfg.vocab * sizeof(float),
+                                       cudaMemcpyDeviceToHost, eng->stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     }
-    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     return 0;
 }
 
@@ -2832,32 +4155,61 @@ int flint_engine_step_greedy(flint_engine_t *eng, uint32_t seat,
     if (eng->seat_len[seat] >= eng->max_context) return -1;
 
     int32_t h_pos = (int32_t)eng->seat_len[seat];
-    CUDA_CHECK(cudaMemcpyAsync(eng->d_ids, &token_id, sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
-    CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, &h_pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
-
-    if (eng->use_graphs && !collect_taps) {
-        if (!eng->graph_m1_ready[seat]) {
-            cudaGraph_t g = NULL;
-            CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
-            encode_flint_forward(eng, seat, false, 1, 0, false, false, true);
-            CUDA_CHECK(cudaStreamEndCapture(eng->stream, &g));
-            CUDA_CHECK(cudaGraphInstantiate(&eng->graph_m1[seat], g, 0));
-            cudaGraphDestroy(g);
-            eng->graph_m1_ready[seat] = true;
-        }
-        CUDA_CHECK(cudaGraphLaunch(eng->graph_m1[seat], eng->stream));
-    } else {
-        encode_flint_forward(eng, seat, false, 1, 0, collect_taps != 0, false, true);
-        if (collect_taps && eng->df.enabled) dflash_absorb(eng, seat, eng->d_taps, 1, eng->seat_len[seat]);
-    }
-
     uint32_t next_tok = 0;
-    CUDA_CHECK(cudaMemcpyAsync(&next_tok, eng->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost, eng->stream));
-    if (out_logits) {
-        CUDA_CHECK(cudaMemcpyAsync(out_logits, eng->d_logits, (size_t)eng->cfg.vocab * sizeof(float),
-                                   cudaMemcpyDeviceToHost, eng->stream));
+
+    if (eng->tp_size == 2u) {
+        flint_tp2_state_t *tp = eng->tp2;
+        if (tp2_copy_inputs(eng, &token_id, 1u, &h_pos, 1u) != 0) return -1;
+        if (eng->use_graphs && !collect_taps) {
+            for (int r = 0; r < 2; ++r) {
+                if (!tp->r[r].graph_m1_ready[seat]) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    cudaGraph_t g = NULL;
+                    CUDA_CHECK(cudaStreamBeginCapture(tp->r[r].stream, cudaStreamCaptureModeThreadLocal));
+                    tp2_encode_rank_full(eng, &tp->r[r], seat, false, 1u, 0u, false, false, true);
+                    CUDA_CHECK(cudaStreamEndCapture(tp->r[r].stream, &g));
+                    CUDA_CHECK(cudaGraphInstantiate(&tp->r[r].graph_m1[seat], g, 0));
+                    cudaGraphDestroy(g);
+                    tp->r[r].graph_m1_ready[seat] = true;
+                }
+            }
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaGraphLaunch(tp->r[r].graph_m1[seat], tp->r[r].stream));
+            }
+            cudaSetDevice(0);
+        } else {
+            tp2_encode_eager_lockstep(eng, seat, false, 1u, 0u, collect_taps != 0, false, true);
+            if (collect_taps && eng->df.enabled) dflash_absorb(eng, seat, eng->d_taps, 1u, eng->seat_len[seat]);
+        }
+        if (tp2_sync_and_read_argmax(eng, 1u, &next_tok, out_logits) != 0) return -1;
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_ids, &token_id, sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, &h_pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+
+        if (eng->use_graphs && !collect_taps) {
+            if (!eng->graph_m1_ready[seat]) {
+                cudaGraph_t g = NULL;
+                CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+                encode_flint_forward(eng, seat, false, 1, 0, false, false, true);
+                CUDA_CHECK(cudaStreamEndCapture(eng->stream, &g));
+                CUDA_CHECK(cudaGraphInstantiate(&eng->graph_m1[seat], g, 0));
+                cudaGraphDestroy(g);
+                eng->graph_m1_ready[seat] = true;
+            }
+            CUDA_CHECK(cudaGraphLaunch(eng->graph_m1[seat], eng->stream));
+        } else {
+            encode_flint_forward(eng, seat, false, 1, 0, collect_taps != 0, false, true);
+            if (collect_taps && eng->df.enabled) dflash_absorb(eng, seat, eng->d_taps, 1, eng->seat_len[seat]);
+        }
+
+        CUDA_CHECK(cudaMemcpyAsync(&next_tok, eng->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost, eng->stream));
+        if (out_logits) {
+            CUDA_CHECK(cudaMemcpyAsync(out_logits, eng->d_logits, (size_t)eng->cfg.vocab * sizeof(float),
+                                       cudaMemcpyDeviceToHost, eng->stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     }
-    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     eng->seat_len[seat] += 1;
     if (out_next_token) *out_next_token = next_tok;
     return 0;
@@ -2871,7 +4223,11 @@ int flint_engine_generate_plain(flint_engine_t *eng, uint32_t seat,
     double tp0 = now_sec();
     if (flint_engine_prefill(eng, seat, prompt, n_prompt, 0, NULL) != 0) return -1;
     uint32_t next_tok = 0;
-    CUDA_CHECK(cudaMemcpy(&next_tok, eng->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (eng->tp_size == 2u) {
+        if (tp2_sync_and_read_argmax(eng, 1u, &next_tok, NULL) != 0) return -1;
+    } else {
+        CUDA_CHECK(cudaMemcpy(&next_tok, eng->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    }
     double tp1 = now_sec();
 
     uint32_t gen = 0;
@@ -2886,7 +4242,7 @@ int flint_engine_generate_plain(flint_engine_t *eng, uint32_t seat,
         if (stop_on_eos && is_eos_tok(next_tok)) break;
         /* gufo #1855: optional grammar-forced multi-token verification on AR/plain without a drafter! */
         uint32_t g_draft[7];
-        uint32_t g_len = eng->df.gram.ar_enabled ? grammar_propose(&eng->df.gram, 7u, g_draft) : 0u;
+        uint32_t g_len = (eng->tp_size == 1u && eng->df.gram.ar_enabled) ? grammar_propose(&eng->df.gram, 7u, g_draft) : 0u;
         if (g_len >= 1u && eng->seat_len[seat] + 1u + g_len <= eng->max_context) {
             uint32_t VM = 1u + g_len;
             uint32_t verify_ids[8];
@@ -2965,7 +4321,11 @@ int flint_engine_generate_dflash(flint_engine_t *eng, uint32_t seat,
     double tp0 = now_sec();
     if (flint_engine_prefill(eng, seat, prompt, n_prompt, 1, NULL) != 0) return -1;
     uint32_t anchor = 0;
-    CUDA_CHECK(cudaMemcpy(&anchor, eng->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (eng->tp_size == 2u) {
+        if (tp2_sync_and_read_argmax(eng, 1u, &anchor, NULL) != 0) return -1;
+    } else {
+        CUDA_CHECK(cudaMemcpy(&anchor, eng->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    }
     double tp1 = now_sec();
 
     uint32_t gen = 0, rounds = 0, total_accepted = 0;
@@ -2977,55 +4337,53 @@ int flint_engine_generate_dflash(flint_engine_t *eng, uint32_t seat,
         dflash_trim_maybe_add_token(eng, anchor, &oov_ring_mask);
     }
 
-    /* Empirical T_verify(M) Dynamic Controller: smooth 8-round MLE over GB10 calibrated cost curve (VM in {3..8}) */
+    /* R2 Adaptive VM Controller: calibrated R2 sm_70 cost curve */
     const bool adaptive = eng->dflash_adaptive_vm;
-    uint32_t win_acc[8] = {3, 3, 3, 3, 3, 3, 3, 3};
-    uint32_t win_tri[8] = {4, 4, 4, 4, 4, 4, 4, 4};
-    uint32_t win_idx = 0u;
-    const double cost_ms[9] = {0, 0, 20.0, 21.0, 22.1, 23.3, 25.4, 27.6, 29.4};
+    double p_hat = 0.70;
+    double ewma_ms[9];
+    if (flint_is_sm70()) {
+        static const double init_tp1[9] = {0.0, 6.2, 11.2, 12.6, 14.0, 15.2, 16.4, 17.6, 18.7};
+        static const double init_tp2[9] = {0.0, 6.0, 10.6, 11.9, 13.1, 14.1, 15.1, 16.0, 16.8};
+        const double *src_ms = (eng->tp_size == 2u) ? init_tp2 : init_tp1;
+        for (int i = 0; i < 9; ++i) ewma_ms[i] = src_ms[i];
+    } else {
+        static const double init_sm12x[9] = {0.0, 12.0, 20.0, 21.0, 22.1, 23.3, 25.4, 27.6, 29.4};
+        for (int i = 0; i < 9; ++i) ewma_ms[i] = init_sm12x[i];
+    }
     uint32_t sam_cooldown = 0u;
+    uint32_t probe_rounds = 0u;
+    uint32_t ar_bypass_rem = 0u;
+    double ewma_acc = 1.80;
+
+    auto flint_logit = [](double p) -> double {
+        if (p < 0.01) p = 0.01;
+        if (p > 0.99) p = 0.99;
+        return log(p / (1.0 - p));
+    };
 
     double td0 = now_sec();
     while (gen < max_new) {
         if (stop_on_eos && is_eos_tok(anchor)) break;
 
+        double r_t0 = now_sec();
+        uint32_t max_vm = (eng->seat_len[seat] + 8u <= eng->max_context) ? 8u : (eng->max_context - eng->seat_len[seat]);
+        if (max_vm == 0u) break;
         uint32_t VM = eng->dflash_verify_m;
-        if (adaptive) {
-            uint32_t s_acc = 0u, s_tri = 0u;
-            for (int j = 0; j < 8; ++j) { s_acc += win_acc[j]; s_tri += win_tri[j]; }
-            double p_hat = (s_tri > 0u) ? ((double)s_acc / (double)s_tri) : 0.75;
-            if (p_hat < 0.35) p_hat = 0.35;
-            if (p_hat > 0.96) p_hat = 0.96;
-            double best_tps = -1.0;
-            uint32_t best_vm = 5u;
-            for (uint32_t cand = 3u; cand <= 8u; ++cand) {
-                double exp_tok = 1.0, pk = p_hat;
-                for (uint32_t k = 1u; k < cand; ++k) { exp_tok += pk; pk *= p_hat; }
-                double tps = exp_tok / cost_ms[cand];
-                if (tps > best_tps) { best_tps = tps; best_vm = cand; }
-            }
-            VM = best_vm;
-        }
-        if (eng->seat_len[seat] + VM > eng->max_context) {
-            if (eng->seat_len[seat] + 2u > eng->max_context) break;
-            VM = eng->max_context - eng->seat_len[seat];
-        }
-        uint32_t ND = VM - 1u;
+        if (VM > max_vm) VM = max_vm;
 
-        double tr0 = now_sec();
         uint32_t draft[7];
+        float draft_probs[7] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
         bool skip_dflash = false;
-        /* Tier 1: O(1) SamLookup Suffix Automaton (< 3 us, zero GPU DRAM, skips DFlash2!) */
-        if (sam_cooldown == 0u && eng->df.sam.min_match > 0u) {
+
+        if (sam_cooldown == 0u && eng->df.sam.min_match > 0u && max_vm >= 3u) {
             uint32_t mlen = 0u;
-            uint32_t max_d = (eng->max_context - eng->seat_len[seat] > 8u) ? 7u : (eng->max_context - eng->seat_len[seat] - 1u);
+            uint32_t max_d = (max_vm > 1u) ? (max_vm - 1u) : 0u;
             uint32_t sd = sam_match(&eng->df.sam, eng->df.sam.min_match, max_d, draft, &mlen);
             if (sd >= 2u) {
                 uint32_t cap_nd = (mlen >= 7u) ? 7u : ((mlen >= 5u) ? 5u : 4u);
                 if (sd > cap_nd) sd = cap_nd;
-                if (!adaptive && sd > ND) sd = ND;
+                if (!adaptive && sd > VM - 1u) sd = VM - 1u;
                 VM = sd + 1u;
-                ND = sd;
                 skip_dflash = true;
                 ++eng->df.sam.hits;
             }
@@ -3033,44 +4391,97 @@ int flint_engine_generate_dflash(flint_engine_t *eng, uint32_t seat,
             --sam_cooldown;
         }
 
-        /* Tier 2: gufo #1855 Grammar-Forced Multi-Token Verification (skips DFlash2 if >= 2 forced or overrides prefix!) */
+        if (!skip_dflash && adaptive && ar_bypass_rem > 0u) {
+            VM = 1u;
+            skip_dflash = true;
+            --ar_bypass_rem;
+        }
+
         uint32_t g_draft[7];
-        uint32_t g_len = (!skip_dflash && eng->df.gram.enabled) ? grammar_propose(&eng->df.gram, ND, g_draft) : 0u;
-        if (!skip_dflash) {
-            if (dflash_propose_chain(eng, seat, anchor, draft) != 0) return -1;
-            /* Splice exact deterministic grammar tokens at head of draft (0-byte parity guaranteed by target verify!) */
+        uint32_t g_len = (!skip_dflash && max_vm >= 2u && eng->df.gram.enabled)
+            ? grammar_propose(&eng->df.gram, max_vm - 1u, g_draft) : 0u;
+        if (!skip_dflash && max_vm >= 2u && (adaptive || VM >= 2u)) {
+            if (dflash_propose_chain(eng, seat, anchor, draft, draft_probs) != 0) return -1;
             if (g_len > 0u) {
-                for (uint32_t k = 0; k < g_len && k < ND; ++k) draft[k] = g_draft[k];
+                for (uint32_t k = 0; k < g_len && k < 7u; ++k) {
+                    draft[k] = g_draft[k];
+                    draft_probs[k] = 0.96f;
+                }
                 ++eng->df.gram.hits;
             }
+            if (adaptive) {
+                /* Tier S same-round log-odds prefix pruning over online EWMA cost curve (draft already paid -> pick >= 3!) */
+                double lp_hat = flint_logit(p_hat);
+                double surv = 1.0;
+                double exp_tok = 1.0;
+                double best_tps = -1.0;
+                uint32_t best_vm = (max_vm >= 4u) ? 4u : max_vm;
+                for (uint32_t cand = 2u; cand <= max_vm; ++cand) {
+                    double pj = 1.0 / (1.0 + exp(-(0.45 * lp_hat + 0.55 * flint_logit((double)draft_probs[cand - 2u]))));
+                    surv *= pj;
+                    exp_tok += surv;
+                    double tps = exp_tok / ewma_ms[cand];
+                    if (tps > best_tps) { best_tps = tps; best_vm = cand; }
+                }
+                VM = best_vm;
+            }
         }
+        uint32_t ND = VM - 1u;
 
         uint32_t verify_ids[8];
         verify_ids[0] = anchor;
         for (uint32_t k = 0; k < ND; ++k) verify_ids[k + 1] = draft[k];
 
         int32_t h_pos = (int32_t)eng->seat_len[seat];
-        CUDA_CHECK(cudaMemcpyAsync(eng->d_ids, verify_ids, VM * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
-        CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, &h_pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
-
-        if (eng->use_graphs) {
-            if (!eng->graph_verify_ready[seat][VM]) {
-                cudaGraph_t g = NULL;
-                CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
-                encode_flint_forward(eng, seat, false, VM, 0, true, true, true);
-                CUDA_CHECK(cudaStreamEndCapture(eng->stream, &g));
-                CUDA_CHECK(cudaGraphInstantiate(&eng->graph_verify[seat][VM], g, 0));
-                cudaGraphDestroy(g);
-                eng->graph_verify_ready[seat][VM] = true;
-            }
-            CUDA_CHECK(cudaGraphLaunch(eng->graph_verify[seat][VM], eng->stream));
-        } else {
-            encode_flint_forward(eng, seat, false, VM, 0, true, true, true);
-        }
-
         uint32_t target_preds[8];
-        CUDA_CHECK(cudaMemcpyAsync(target_preds, eng->d_argmax, VM * sizeof(uint32_t), cudaMemcpyDeviceToHost, eng->stream));
-        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+        if (eng->tp_size == 2u) {
+            flint_tp2_state_t *tp = eng->tp2;
+            if (tp2_copy_inputs(eng, verify_ids, VM, &h_pos, 1u) != 0) return -1;
+            if (eng->use_graphs) {
+                for (int r = 0; r < 2; ++r) {
+                    if (!tp->r[r].graph_verify_ready[seat][VM]) {
+                        CUDA_CHECK(cudaSetDevice(r));
+                        cudaGraph_t g = NULL;
+                        CUDA_CHECK(cudaStreamBeginCapture(tp->r[r].stream, cudaStreamCaptureModeThreadLocal));
+                        tp2_encode_rank_full(eng, &tp->r[r], seat, false, VM, 0u, (r == 0), true, true);
+                        CUDA_CHECK(cudaStreamEndCapture(tp->r[r].stream, &g));
+                        CUDA_CHECK(cudaGraphInstantiate(&tp->r[r].graph_verify[seat][VM], g, 0));
+                        cudaGraphDestroy(g);
+                        tp->r[r].graph_verify_ready[seat][VM] = true;
+                    }
+                }
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    CUDA_CHECK(cudaGraphLaunch(tp->r[r].graph_verify[seat][VM], tp->r[r].stream));
+                }
+                cudaSetDevice(0);
+            } else {
+                tp2_encode_eager_lockstep(eng, seat, false, VM, 0u, true, true, true);
+            }
+            if (tp2_sync_and_read_argmax(eng, VM, target_preds, NULL) != 0) return -1;
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_ids, verify_ids, VM * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, &h_pos, sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+
+            if (eng->use_graphs) {
+                if (!eng->graph_verify_ready[seat][VM]) {
+                    cudaGraph_t g = NULL;
+                    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+                    encode_flint_forward(eng, seat, false, VM, 0, true, true, true);
+                    CUDA_CHECK(cudaStreamEndCapture(eng->stream, &g));
+                    CUDA_CHECK(cudaGraphInstantiate(&eng->graph_verify[seat][VM], g, 0));
+                    cudaGraphDestroy(g);
+                    eng->graph_verify_ready[seat][VM] = true;
+                }
+                CUDA_CHECK(cudaGraphLaunch(eng->graph_verify[seat][VM], eng->stream));
+            } else {
+                encode_flint_forward(eng, seat, false, VM, 0, true, true, true);
+            }
+
+            CUDA_CHECK(cudaMemcpyAsync(target_preds, eng->d_argmax, VM * sizeof(uint32_t), cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+        }
 
         uint32_t acc = 0;
         while (acc < ND && target_preds[acc] == draft[acc]) ++acc;
@@ -3078,12 +4489,28 @@ int flint_engine_generate_dflash(flint_engine_t *eng, uint32_t seat,
         dflash_absorb(eng, seat, eng->d_taps, commit_rows, eng->seat_len[seat]);
         eng->seat_len[seat] += commit_rows;
 
-        if (!skip_dflash && VM >= 2u && VM <= 8u) {
-            win_acc[win_idx] = acc;
-            win_tri[win_idx] = (acc < ND) ? (acc + 1u) : ND;
-            win_idx = (win_idx + 1u) & 7u;
+        double dt_ms = (now_sec() - r_t0) * 1000.0;
+        if (adaptive && VM >= 1u && VM <= 8u && dt_ms > 1.0 && dt_ms < 80.0) {
+            /* Update EWMA latency for this VM bucket (only when steady, ignore first-capture spike > 80ms) */
+            if (!(VM == 1u && !skip_dflash)) {
+                ewma_ms[VM] = 0.80 * ewma_ms[VM] + 0.20 * dt_ms;
+            }
         }
-        if (skip_dflash && acc == 0u) sam_cooldown = 1u;
+        if (!skip_dflash && VM >= 2u && VM <= 8u) {
+            uint32_t tri = (acc < ND) ? (acc + 1u) : ND;
+            double obs = (tri > 0u) ? ((double)acc / (double)tri) : p_hat;
+            p_hat = 0.85 * p_hat + 0.15 * obs;
+            if (p_hat < 0.20) p_hat = 0.20;
+            if (p_hat > 0.96) p_hat = 0.96;
+            ewma_acc = 0.85 * ewma_acc + 0.15 * (double)acc;
+            ++probe_rounds;
+            /* Break-even on V100: Code averages acc~1.87 (tok/rnd=2.87 -> 188 tok/s), Chat averages acc~0.90 (tok/rnd=1.90 -> 128 tok/s). */
+            if (adaptive && probe_rounds >= 6u && ewma_acc < 1.15) {
+                ar_bypass_rem = 32u;
+                ewma_acc = 1.15;
+            }
+        }
+        if (skip_dflash && ND > 0u && acc == 0u) sam_cooldown = 1u;
 
         bool hit_eos = false;
         for (uint32_t k = 0; k < acc && gen < max_new; ++k) {
@@ -3136,7 +4563,11 @@ int flint_engine_generate_concurrent(flint_engine_t *eng, uint32_t n_seats,
     for (uint32_t s = 0; s < n_seats; ++s) {
         flint_engine_reset_seat(eng, s);
         if (flint_engine_prefill(eng, s, prompts[s], prompt_lens[s], 0, NULL) != 0) return -1;
-        CUDA_CHECK(cudaMemcpy(&cur_tok[s], eng->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (eng->tp_size == 2u) {
+            if (tp2_sync_and_read_argmax(eng, 1u, &cur_tok[s], NULL) != 0) return -1;
+        } else {
+            CUDA_CHECK(cudaMemcpy(&cur_tok[s], eng->d_argmax, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        }
         total_prompt += prompt_lens[s];
         if (max_new > 0) {
             out_tokens[s][gen[s]++] = cur_tok[s];
@@ -3155,27 +4586,54 @@ int flint_engine_generate_concurrent(flint_engine_t *eng, uint32_t n_seats,
         }
         if (!any_active) break;
 
-        CUDA_CHECK(cudaMemcpyAsync(eng->d_ids, cur_tok, n_seats * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
-        CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, h_pos, n_seats * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
-
-        if (eng->use_graphs && n_seats == 4u) {
-            if (!eng->graph_c4_ready) {
-                cudaGraph_t g = NULL;
-                CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
-                encode_flint_forward(eng, 0, true, 4, 0, false, true, true);
-                CUDA_CHECK(cudaStreamEndCapture(eng->stream, &g));
-                CUDA_CHECK(cudaGraphInstantiate(&eng->graph_c4, g, 0));
-                cudaGraphDestroy(g);
-                eng->graph_c4_ready = true;
-            }
-            CUDA_CHECK(cudaGraphLaunch(eng->graph_c4, eng->stream));
-        } else {
-            encode_flint_forward(eng, 0, true, n_seats, 0, false, true, true);
-        }
-
         uint32_t next_toks[16];
-        CUDA_CHECK(cudaMemcpyAsync(next_toks, eng->d_argmax, n_seats * sizeof(uint32_t), cudaMemcpyDeviceToHost, eng->stream));
-        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+        if (eng->tp_size == 2u) {
+            flint_tp2_state_t *tp = eng->tp2;
+            if (tp2_copy_inputs(eng, cur_tok, n_seats, h_pos, n_seats) != 0) return -1;
+            if (eng->use_graphs && n_seats == 4u) {
+                for (int r = 0; r < 2; ++r) {
+                    if (!tp->r[r].graph_c4_ready) {
+                        CUDA_CHECK(cudaSetDevice(r));
+                        cudaGraph_t g = NULL;
+                        CUDA_CHECK(cudaStreamBeginCapture(tp->r[r].stream, cudaStreamCaptureModeThreadLocal));
+                        tp2_encode_rank_full(eng, &tp->r[r], 0u, true, 4u, 0u, false, true, true);
+                        CUDA_CHECK(cudaStreamEndCapture(tp->r[r].stream, &g));
+                        CUDA_CHECK(cudaGraphInstantiate(&tp->r[r].graph_c4, g, 0));
+                        cudaGraphDestroy(g);
+                        tp->r[r].graph_c4_ready = true;
+                    }
+                }
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    CUDA_CHECK(cudaGraphLaunch(tp->r[r].graph_c4, tp->r[r].stream));
+                }
+                cudaSetDevice(0);
+            } else {
+                tp2_encode_eager_lockstep(eng, 0u, true, n_seats, 0u, false, true, true);
+            }
+            if (tp2_sync_and_read_argmax(eng, n_seats, next_toks, NULL) != 0) return -1;
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_ids, cur_tok, n_seats * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_pos, h_pos, n_seats * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+
+            if (eng->use_graphs && n_seats == 4u) {
+                if (!eng->graph_c4_ready) {
+                    cudaGraph_t g = NULL;
+                    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+                    encode_flint_forward(eng, 0, true, 4, 0, false, true, true);
+                    CUDA_CHECK(cudaStreamEndCapture(eng->stream, &g));
+                    CUDA_CHECK(cudaGraphInstantiate(&eng->graph_c4, g, 0));
+                    cudaGraphDestroy(g);
+                    eng->graph_c4_ready = true;
+                }
+                CUDA_CHECK(cudaGraphLaunch(eng->graph_c4, eng->stream));
+            } else {
+                encode_flint_forward(eng, 0, true, n_seats, 0, false, true, true);
+            }
+
+            CUDA_CHECK(cudaMemcpyAsync(next_toks, eng->d_argmax, n_seats * sizeof(uint32_t), cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+        }
 
         for (uint32_t s = 0; s < n_seats; ++s) {
             if (!done[s]) {
@@ -3703,6 +5161,7 @@ int main(int argc, char **argv) {
     uint32_t max_ctx = 32768;
     uint32_t max_seats = 4;
     uint32_t gen_tokens = 128;
+    uint32_t tp_size = 1;
     int use_graphs = 1;
     int mode_c4 = 0;
     uint32_t pp_len = 0;
@@ -3713,21 +5172,22 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--seats") == 0 && i + 1 < argc) max_seats = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--gen") == 0 && i + 1 < argc) gen_tokens = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tp") == 0 && i + 1 < argc) tp_size = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-graphs") == 0) use_graphs = 0;
         else if (strcmp(argv[i], "--c4") == 0) mode_c4 = 1;
         else if (strcmp(argv[i], "--pp") == 0 && i + 1 < argc) pp_len = (uint32_t)atoi(argv[++i]);
     }
     if (!model_dir) {
-        fprintf(stderr, "Usage: %s --model <sioq_dir> [--dflash <dflash_dir>] [--ctx N] [--gen N] [--c4] [--pp N]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --model <sioq_dir> [--dflash <dflash_dir>] [--tp 1|2] [--ctx N] [--gen N] [--c4] [--pp N]\n", argv[0]);
         return 1;
     }
 
-    flint_engine_t *eng = flint_engine_create(model_dir, dflash_dir, max_ctx, max_seats, use_graphs);
+    flint_engine_t *eng = flint_engine_create_tp(model_dir, dflash_dir, max_ctx, max_seats, use_graphs, tp_size);
     if (!eng) return 1;
     flint_stats_t info;
     flint_engine_get_info(eng, &info);
-    printf("[flint_sioq_cuda v2] Loaded in %.3f s | KV/seat=%.2f MiB (SWA=%.2f MiB, Full=%.2f MiB) | graphs=%d | dflash=%d\n",
-           info.load_s,
+    printf("[flint_sioq_cuda v2] TP=%u Loaded in %.3f s | KV/seat=%.2f MiB (SWA=%.2f MiB, Full=%.2f MiB) | graphs=%d | dflash=%d\n",
+           tp_size, info.load_s,
            (double)info.kv_bytes_per_seat / (1024.0 * 1024.0),
            (double)info.swa_kv_bytes_per_seat / (1024.0 * 1024.0),
            (double)info.full_kv_bytes_per_seat / (1024.0 * 1024.0),

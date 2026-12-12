@@ -41,8 +41,9 @@ except ImportError:
 # SiOQ v0.8.0 Wire Constants (exact match with include/sioq_format.h)
 # =============================================================================
 
-SIOQ_MAGIC_V8 = 0x31303030514F4953  # "SIOQ0001" LE
-SIOQ_VERSION_MAJOR = 8
+SIOQ_MAGIC_V9 = 0x31303030514F4953  # "SIOQ0001" LE
+SIOQ_MAGIC_V8 = SIOQ_MAGIC_V9
+SIOQ_VERSION_MAJOR = 9
 SIOQ_VERSION_MINOR = 0
 SIOQ_HEADER_BYTES = 256
 SIOQ_DESC_BYTES = 256

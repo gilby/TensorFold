@@ -48,7 +48,8 @@ pub fn maybeMake(gpa: std.mem.Allocator, device: mtl.Device, w: *wts.Weights, c:
 fn maybeMakeWith(gpa: std.mem.Allocator, device: mtl.Device, w: *wts.Weights, c: *const cfg.Config, on: bool, external_drafter: bool, allow_without_mtp: bool, used: usize, limit: usize) !void {
     if (!on or external_drafter or c.tp != 1 or (!allow_without_mtp and w.mtp == null) or w.draft_head != null) return;
     const h = w.head;
-    const is_hint8 = h.more == 0 and h.bits == 8 and h.group == sioq_hint.HINT8_GROUP and h.n > 0 and h.k > 0 and h.k % 128 == 0;
+    const is_hint8 = h.more == 0 and h.bits == 8 and (h.group == sioq_hint.HINT8_GROUP or h.group == sioq_hint.HI8_ROW_GROUP) and h.n > 0 and h.k > 0 and h.k % 128 == 0;
+    const is_hi8_row = h.group == sioq_hint.HI8_ROW_GROUP;
     const is_aff8 = h.more == 0 and h.bits == 8 and h.group == 64 and h.n > 0 and h.k > 0 and h.k % 64 == 0;
     if (!is_hint8 and !is_aff8) return;
     const fmt: affine.Width = .{ .bits = 4, .group = 64 };
@@ -72,7 +73,7 @@ fn maybeMakeWith(gpa: std.mem.Allocator, device: mtl.Device, w: *wts.Weights, c:
     if (is_hint8) {
         const src_w: [*]const i8 = @ptrCast(h.w.addr());
         const src_s: [*]const u16 = @ptrCast(@alignCast(h.s.addr()));
-        try quantizeHint8Parallel(src_w, src_s, dst_w, dst_s, dst_b, h.n, h.k);
+        try quantizeHint8Parallel(src_w, src_s, is_hi8_row, dst_w, dst_s, dst_b, h.n, h.k);
     } else {
         const src_w: [*]const u8 = @ptrCast(h.w.addr());
         const src_s: [*]const u16 = @ptrCast(@alignCast(h.s.addr()));
@@ -101,30 +102,31 @@ fn quantizeParallel(src_w: [*]const u8, src_s: [*]const u16, src_b: [*]const u16
     for (results[0..workers]) |r| try r;
 }
 
-fn quantizeHint8Parallel(src_w: [*]const i8, src_s: [*]const u16, dst_w: [*]u32, dst_s: [*]u16, dst_b: [*]u16, n: u32, k: u32) error{ NonFiniteAffineInput, NonFiniteAffineRange }!void {
+fn quantizeHint8Parallel(src_w: [*]const i8, src_s: [*]const u16, is_row_scale: bool, dst_w: [*]u32, dst_s: [*]u16, dst_b: [*]u16, n: u32, k: u32) error{ NonFiniteAffineInput, NonFiniteAffineRange }!void {
     var signs: [16384]i8 = undefined;
     sioq_hint.fillSplitMixSigns(sioq_hint.SEED_RIGHT, signs[0..k]);
     const workers = @min(max_workers, std.Thread.getCpuCount() catch 1, @max(1, @as(usize, n) / 512));
     const per = (@as(usize, n) + workers - 1) / workers;
     var results: [max_workers]error{ NonFiniteAffineInput, NonFiniteAffineRange }!void = @splat({});
     var threads: [max_workers]?std.Thread = @splat(null);
-    for (1..workers) |t| threads[t] = std.Thread.spawn(.{}, runHint8Range, .{ &results[t], src_w, src_s, &signs, dst_w, dst_s, dst_b, k, t * per, @min(@as(usize, n), (t + 1) * per) }) catch null;
-    runHint8Range(&results[0], src_w, src_s, &signs, dst_w, dst_s, dst_b, k, 0, @min(@as(usize, n), per));
-    for (1..workers) |t| if (threads[t]) |th| th.join() else runHint8Range(&results[t], src_w, src_s, &signs, dst_w, dst_s, dst_b, k, t * per, @min(@as(usize, n), (t + 1) * per));
+    for (1..workers) |t| threads[t] = std.Thread.spawn(.{}, runHint8Range, .{ &results[t], src_w, src_s, is_row_scale, &signs, dst_w, dst_s, dst_b, k, t * per, @min(@as(usize, n), (t + 1) * per) }) catch null;
+    runHint8Range(&results[0], src_w, src_s, is_row_scale, &signs, dst_w, dst_s, dst_b, k, 0, @min(@as(usize, n), per));
+    for (1..workers) |t| if (threads[t]) |th| th.join() else runHint8Range(&results[t], src_w, src_s, is_row_scale, &signs, dst_w, dst_s, dst_b, k, t * per, @min(@as(usize, n), (t + 1) * per));
     for (results[0..workers]) |r| try r;
 }
 
-fn runHint8Range(out: *error{ NonFiniteAffineInput, NonFiniteAffineRange }!void, src_w: [*]const i8, src_s: [*]const u16, signs: *const [16384]i8, dst_w: [*]u32, dst_s: [*]u16, dst_b: [*]u16, k: u32, r0: usize, r1: usize) void {
-    out.* = quantizeHint8Rows(src_w, src_s, signs, dst_w, dst_s, dst_b, k, r0, r1);
+fn runHint8Range(out: *error{ NonFiniteAffineInput, NonFiniteAffineRange }!void, src_w: [*]const i8, src_s: [*]const u16, is_row_scale: bool, signs: *const [16384]i8, dst_w: [*]u32, dst_s: [*]u16, dst_b: [*]u16, k: u32, r0: usize, r1: usize) void {
+    out.* = quantizeHint8Rows(src_w, src_s, is_row_scale, signs, dst_w, dst_s, dst_b, k, r0, r1);
 }
 
-fn quantizeHint8Rows(src_w: [*]const i8, src_s: [*]const u16, signs: *const [16384]i8, dst_w: [*]u32, dst_s: [*]u16, dst_b: [*]u16, k: u32, r0: usize, r1: usize) error{ NonFiniteAffineInput, NonFiniteAffineRange }!void {
+fn quantizeHint8Rows(src_w: [*]const i8, src_s: [*]const u16, is_row_scale: bool, signs: *const [16384]i8, dst_w: [*]u32, dst_s: [*]u16, dst_b: [*]u16, k: u32, r0: usize, r1: usize) error{ NonFiniteAffineInput, NonFiniteAffineRange }!void {
     const nb: usize = @as(usize, k) / 128;
     const ng: usize = @as(usize, k) / 64;
     for (r0..r1) |r| {
         for (0..nb) |b| {
             var block: [128]f32 = undefined;
-            sioq_hint.unrotateHint8Block128(src_w + r * @as(usize, k) + b * 128, src_s[r * nb + b], signs[b * 128 ..].ptr, &block);
+            const sc_bits = if (is_row_scale) src_s[r] else src_s[r * nb + b];
+            sioq_hint.unrotateHint8Block128(src_w + r * @as(usize, k) + b * 128, sc_bits, signs[b * 128 ..].ptr, &block);
             for (0..2) |half_g| {
                 const g = r * ng + b * 2 + half_g;
                 const vals = block[half_g * 64 ..][0..64];

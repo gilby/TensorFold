@@ -22,6 +22,9 @@ const Affine = affine.Affine;
 pub const HINT8_GROUP: u16 = 1024;
 pub const INT8_UNROT_GROUP: u16 = 1025;
 pub const HINT4_GROUP: u16 = 1026;
+pub const HI8_ROW_GROUP: u16 = 1027;
+pub const HI4_ROW_GROUP: u16 = 1028;
+pub const HI8_HWIDE_GROUP: u16 = 1029;
 pub const SEED_RIGHT: u64 = 0x510C000800000001;
 
 const MAX_K: usize = 16384;
@@ -30,7 +33,7 @@ const ACT_I8_BYTES: usize = 128 * 1024 * 1024; // 128 MiB: covers 8192x16384 den
 const ACT_SC_BYTES: usize = 4 * 1024 * 1024; // 4 MiB: covers 1M float scales
 
 pub fn isHint8(q: Affine) bool {
-    return q.group == HINT8_GROUP;
+    return q.group == HINT8_GROUP or q.group == HI8_ROW_GROUP or q.group == HI8_HWIDE_GROUP;
 }
 
 pub fn isInt8Unrot(q: Affine) bool {
@@ -38,11 +41,17 @@ pub fn isInt8Unrot(q: Affine) bool {
 }
 
 pub fn isHint4(q: Affine) bool {
-    return q.group == HINT4_GROUP;
+    return q.group == HINT4_GROUP or q.group == HI4_ROW_GROUP;
 }
 
 pub fn isSioqAffine(q: Affine) bool {
-    return q.group == HINT8_GROUP or q.group == INT8_UNROT_GROUP or q.group == HINT4_GROUP;
+    return isHint8(q) or isInt8Unrot(q) or isHint4(q);
+}
+
+fn rotWideWidth(k: u32) u32 {
+    var w: u32 = 4096;
+    while (w > 128 and (w > k or (k % w) != 0)) : (w >>= 1) {}
+    return w;
 }
 
 /// Deterministic SplitMix64 sign sequence in {-1, +1} matching `sioq_math.c:sioq_gen_signs`.
@@ -75,7 +84,8 @@ pub fn hasContainer(dir: []const u8) bool {
     }
     var hdr: sioq.FileHeader = undefined;
     @memcpy(std.mem.asBytes(&hdr), &hdr_bytes);
-    if (hdr.magic != sioq.MAGIC_V8 or hdr.header_bytes != @sizeOf(sioq.FileHeader)) return false;
+    if (hdr.magic != sioq.MAGIC_V9 or hdr.header_bytes != @sizeOf(sioq.FileHeader)) return false;
+    if (hdr.version_major < sioq.VERSION_MAJOR_V6 or hdr.version_major > sioq.VERSION_MAJOR_V9) return false;
     const stored = hdr.header_crc32;
     hdr.header_crc32 = 0;
     if (sioq.crc32c(std.mem.asBytes(&hdr), 0) != stored) return false;
@@ -111,7 +121,8 @@ fn validateHeader(mem: []const u8, expected_idx: u32) !sioq.FileHeader {
     if (mem.len < @sizeOf(sioq.FileHeader)) return error.BadSioq;
     var hdr: sioq.FileHeader = undefined;
     @memcpy(std.mem.asBytes(&hdr), mem[0..@sizeOf(sioq.FileHeader)]);
-    if (hdr.magic != sioq.MAGIC_V8 or hdr.header_bytes != @sizeOf(sioq.FileHeader)) return error.BadSioq;
+    if (hdr.magic != sioq.MAGIC_V9 or hdr.header_bytes != @sizeOf(sioq.FileHeader)) return error.BadSioq;
+    if (hdr.version_major < sioq.VERSION_MAJOR_V6 or hdr.version_major > sioq.VERSION_MAJOR_V9) return error.BadSioq;
     const stored = hdr.header_crc32;
     hdr.header_crc32 = 0;
     if (sioq.crc32c(std.mem.asBytes(&hdr), 0) != stored) return error.BadCrc;
@@ -194,8 +205,8 @@ const ContainerCtx = struct {
 
     fn plainBf16(ctx: *ContainerCtx, comptime fmt: []const u8, args: anytype) !Ref {
         const d = try ctx.getDesc(fmt, args);
-        if (d.tier == @intFromEnum(sioq.Tier.native_bf16)) return ctx.dataRef(d);
-        if (d.tier == @intFromEnum(sioq.Tier.native_fp32)) {
+        if (d.tier == @backingInt(sioq.Tier.native_bf16)) return ctx.dataRef(d);
+        if (d.tier == @backingInt(sioq.Tier.native_fp32)) {
             const n = @as(usize, @intCast(d.data_bytes)) / 4;
             const r = ctx.aux.take(n * 2);
             if (!ctx.dry) {
@@ -210,8 +221,8 @@ const ContainerCtx = struct {
 
     fn plainF32(ctx: *ContainerCtx, comptime fmt: []const u8, args: anytype) !Ref {
         const d = try ctx.getDesc(fmt, args);
-        if (d.tier == @intFromEnum(sioq.Tier.native_fp32)) return ctx.dataRef(d);
-        if (d.tier == @intFromEnum(sioq.Tier.native_bf16)) {
+        if (d.tier == @backingInt(sioq.Tier.native_fp32)) return ctx.dataRef(d);
+        if (d.tier == @backingInt(sioq.Tier.native_bf16)) {
             const n = @as(usize, @intCast(d.data_bytes)) / 2;
             const r = ctx.aux.take(n * 4);
             if (!ctx.dry) {
@@ -233,7 +244,7 @@ const ContainerCtx = struct {
         const r = ctx.aux.take(packed_bytes);
         if (!ctx.dry) {
             const src = ctx.sliceData(f);
-            const is_f32 = f.tier == @intFromEnum(sioq.Tier.native_fp32);
+            const is_f32 = f.tier == @backingInt(sioq.Tier.native_fp32);
             const out: [*]u16 = @ptrCast(@alignCast(r.addr()));
             var o: usize = 0;
             for (0..6) |og| for (0..8) |sgn| for (0..32) |lane| for (0..16) |ii| for (0..4) |tm| for (0..4) |tn| {
@@ -252,7 +263,7 @@ const ContainerCtx = struct {
         const r = ctx.aux.take(E * K * 2);
         if (!ctx.dry) {
             const src = ctx.sliceData(d);
-            const is_f32 = d.tier == @intFromEnum(sioq.Tier.native_fp32);
+            const is_f32 = d.tier == @backingInt(sioq.Tier.native_fp32);
             const out: [*]u16 = @ptrCast(@alignCast(r.addr()));
             var o: usize = 0;
             for (0..E / 4) |q| for (0..8) |thr| for (0..K / 32) |ii| for (0..4) |tm| for (0..4) |tn| {
@@ -270,7 +281,7 @@ const ContainerCtx = struct {
             inline for (.{ "q", "k", "v" }, 0..) |p_nm, part| {
                 const d = try ctx.getDesc(wts.prefix ++ "layers.{d}.self_attn." ++ p_nm ++ "_conv1d.weight", .{i});
                 const src = ctx.sliceData(d);
-                const is_f32 = d.tier == @intFromEnum(sioq.Tier.native_fp32);
+                const is_f32 = d.tier == @backingInt(sioq.Tier.native_fp32);
                 for (0..channels) |ch| for (0..taps) |tap| {
                     const idx = ch * taps + tap;
                     out[tap * 3 * channels + part * channels + ch] = if (is_f32)
@@ -285,11 +296,16 @@ const ContainerCtx = struct {
 
     fn hint8Single(ctx: *ContainerCtx, comptime fmt: []const u8, args: anytype, expected_n: usize, expected_k: usize) !Affine {
         const d = try ctx.getDesc(fmt, args);
-        if (d.tier != @intFromEnum(sioq.Tier.a8_prefill) or d.rows != expected_n or d.cols != expected_k) {
-            std.log.err("glm sioq-hint: unexpected hint8 shape/tier on {s}: tier={d} {d}x{d} want {d}x{d}", .{ d.nameSlice(), d.tier, d.rows, d.cols, expected_n, expected_k });
+        if (d.tier != @backingInt(sioq.Tier.hi8) or d.rows != expected_n or d.cols != expected_k) {
+            std.log.err("glm sioq-hint: unexpected hi8 shape/tier on {s}: tier={d} {d}x{d} want {d}x{d}", .{ d.nameSlice(), d.tier, d.rows, d.cols, expected_n, expected_k });
             return error.UnexpectedTensor;
         }
-        const grp: u16 = if (d.rotation == 0) INT8_UNROT_GROUP else HINT8_GROUP;
+        const grp: u16 = if (d.rotation == 0)
+            INT8_UNROT_GROUP
+        else if (d.scale_mode == @backingInt(sioq.ScaleMode.hi_row_f16))
+            (if (d.rotation == @backingInt(sioq.Rotation.hwide)) HI8_HWIDE_GROUP else HI8_ROW_GROUP)
+        else
+            HINT8_GROUP;
         const dummy = ctx.dataRef(d);
         return .{ .w = ctx.dataRef(d), .s = ctx.scaleRef(d), .b = dummy, .n = @intCast(expected_n), .k = @intCast(expected_k), .bits = 8, .group = grp };
     }
@@ -306,10 +322,14 @@ const ContainerCtx = struct {
                 std.log.err("glm sioq-hint: missing tensor {s}", .{full});
                 return error.MissingTensor;
             };
-            if (d.tier != @intFromEnum(sioq.Tier.a8_prefill) or d.rows != n or d.cols != k) {
+            if (d.tier != @backingInt(sioq.Tier.hi8) or d.rows != n or d.cols != k) {
                 std.log.err("glm sioq-hint: bad stack member {s}: tier={d} {d}x{d}", .{ full, d.tier, d.rows, d.cols });
                 return error.UnexpectedTensor;
             }
+            const grp: u16 = if (d.scale_mode == @backingInt(sioq.ScaleMode.hi_row_f16))
+                (if (d.rotation == @backingInt(sioq.Rotation.hwide)) HI8_HWIDE_GROUP else HI8_ROW_GROUP)
+            else
+                HINT8_GROUP;
             const run: affine.Run = .{
                 .w = ctx.dataRef(d),
                 .s = ctx.scaleRef(d),
@@ -317,10 +337,10 @@ const ContainerCtx = struct {
                 .row = @intCast(row),
                 .n = @intCast(n),
                 .bits = 8,
-                .group = HINT8_GROUP,
+                .group = grp,
             };
             if (ri == 0) {
-                out = .{ .w = run.w, .s = run.s, .b = run.b, .n = 0, .k = @intCast(k), .bits = 8, .group = HINT8_GROUP };
+                out = .{ .w = run.w, .s = run.s, .b = run.b, .n = 0, .k = @intCast(k), .bits = 8, .group = grp };
             } else {
                 out.runs[ri - 1] = run;
             }
@@ -333,11 +353,25 @@ const ContainerCtx = struct {
 
     fn hint4Expert(ctx: *ContainerCtx, i: usize, proj: []const u8, n: usize, k: usize, experts: usize) !Affine {
         const d = try ctx.getDesc(wts.prefix ++ "layers.{d}.mlp.experts.{s}", .{ i, proj });
-        if (d.tier != @intFromEnum(sioq.Tier.hint4_g16) or d.num_experts != experts or d.rows != experts * n or d.cols != k) {
+        if (d.tier != @backingInt(sioq.Tier.hi4) or d.num_experts != experts or d.rows != experts * n or d.cols != k) {
             std.log.err("glm sioq-hint: bad MoE tensor {s}: tier={d} E={d} {d}x{d}", .{ d.nameSlice(), d.tier, d.num_experts, d.rows, d.cols });
             return error.UnexpectedTensor;
         }
-        return .{ .w = ctx.dataRef(d), .s = ctx.scaleRef(d), .b = ctx.auxRef(d), .n = @intCast(n), .k = @intCast(k), .bits = 4, .group = HINT4_GROUP };
+        const is_row_u4 = d.scale_mode == @backingInt(sioq.ScaleMode.hi4_row_u4);
+        const grp: u16 = if (is_row_u4) HI4_ROW_GROUP else HINT4_GROUP;
+        // v0.9 packs [hi_super_f16 | hi4_sub_u4] contiguously inside `scales` (aux_bytes == 0);
+        // v0.8 legacy stores super-scales in `scales` and sub-scales in `aux` (aux_bytes > 0).
+        const s_ref = ctx.scaleRef(d);
+        const sub_ref = if (d.aux_bytes > 0)
+            ctx.auxRef(d)
+        else blk: {
+            const super_bytes: usize = if (is_row_u4)
+                @as(usize, d.rows) * 2
+            else
+                @as(usize, d.rows) * (@as(usize, d.cols) / 128) * 2;
+            break :blk s_ref.at(super_bytes);
+        };
+        return .{ .w = ctx.dataRef(d), .s = s_ref, .b = sub_ref, .n = @intCast(n), .k = @intCast(k), .bits = 4, .group = grp };
     }
 };
 
@@ -528,16 +562,17 @@ pub fn loadWeights(
 // ============================================================================
 
 const FwhtArgs = extern struct { rows: u32, k: u32, ldx: u32, pad: u32 = 0 };
+const HwideArgs = extern struct { rows: u32, k: u32, ldx: u32, rot_width: u32 };
 const FwhtDualArgs = extern struct { rows0: u32, rows1: u32, k: u32, pad: u32 = 0 };
 const MmArgs = extern struct { rows: i32, n: i32, k: i32, ldy: i32, experts: i32, topk: i32, lim: f32, pad: i32 = 0 };
-const DecArgs = extern struct { rows: i32, n: i32, k: i32, ldo: i32, experts: i32, topk: i32, lim: f32, pad: i32 = 0 };
+const DecArgs = extern struct { rows: i32, n: i32, k: i32, ldo: i32, experts: i32, topk: i32, lim: f32, row_scale: i32 = 0 };
 const StackArgs = extern struct {
     rows: i32,
     n_total: i32,
     k: i32,
     ldo: i32,
     nparts: i32,
-    pad: i32 = 0,
+    row_scale: i32 = 0,
     row_off: [6]i32,
     row_end: [6]i32,
 };
@@ -564,6 +599,16 @@ pub const Pipes = struct {
     unabsorb_int8: mtl.Pipeline,
     absorb_nax_int8: mtl.Pipeline,
     unabsorb_nax_int8: mtl.Pipeline,
+    // SiOQ v0.9.0 zero-drain NAX & POP25 pipelines
+    act_rot_h128_i8_tok: mtl.Pipeline,
+    act_rot_hwide_f32: mtl.Pipeline,
+    act_rot_hwide_i8_tok: mtl.Pipeline,
+    hi8_prefill_row: mtl.Pipeline,
+    moe_hi4_glu_row_32: mtl.Pipeline,
+    moe_hi4_glu_row_64: mtl.Pipeline,
+    moe_hi4_down_row_32: mtl.Pipeline,
+    moe_hi4_down_row_64: mtl.Pipeline,
+    pop25_decode: mtl.Pipeline,
     kda_hint8: ?[2]mtl.Pipeline = null,
     signs_buf: mtl.Buffer,
     xrot_f32: mtl.Buffer,
@@ -599,6 +644,15 @@ pub const Pipes = struct {
             "glm_unabsorb_int8_g128",
             "glm_absorb_nax_int8_g128",
             "glm_unabsorb_nax_int8_g128",
+            "k_sioq_act_rot_h128_i8_tok",
+            "k_sioq_act_rot_hwide_f32",
+            "k_sioq_act_rot_hwide_i8_tok",
+            "k_sioq_hi8_prefill_row",
+            "k_sioq_moe_hi4_gather_glu_row_32",
+            "k_sioq_moe_hi4_gather_glu_row_64",
+            "k_sioq_moe_hi4_gather_scatter_row_32",
+            "k_sioq_moe_hi4_gather_scatter_row_64",
+            "k_sioq_pop25_decode",
         };
         var made: [names.len]mtl.Pipeline = undefined;
         var built: usize = 0;
@@ -641,12 +695,21 @@ pub const Pipes = struct {
             .unabsorb_int8 = made[17],
             .absorb_nax_int8 = made[18],
             .unabsorb_nax_int8 = made[19],
+            .act_rot_h128_i8_tok = made[20],
+            .act_rot_hwide_f32 = made[21],
+            .act_rot_hwide_i8_tok = made[22],
+            .hi8_prefill_row = made[23],
+            .moe_hi4_glu_row_32 = made[24],
+            .moe_hi4_glu_row_64 = made[25],
+            .moe_hi4_down_row_32 = made[26],
+            .moe_hi4_down_row_64 = made[27],
+            .pop25_decode = made[28],
             .kda_hint8 = null,
             .signs_buf = signs_buf,
             .xrot_f32 = xrot_f32,
             .act_i8 = act_i8,
             .act_sc = act_sc,
-            .hash = std.hash.Wyhash.hash(0x510C0008, src),
+            .hash = std.hash.Wyhash.hash(0x510C0009, src),
         };
     }
 
@@ -671,6 +734,15 @@ pub const Pipes = struct {
         p.unabsorb_int8.deinit();
         p.absorb_nax_int8.deinit();
         p.unabsorb_nax_int8.deinit();
+        p.act_rot_h128_i8_tok.deinit();
+        p.act_rot_hwide_f32.deinit();
+        p.act_rot_hwide_i8_tok.deinit();
+        p.hi8_prefill_row.deinit();
+        p.moe_hi4_glu_row_32.deinit();
+        p.moe_hi4_glu_row_64.deinit();
+        p.moe_hi4_down_row_32.deinit();
+        p.moe_hi4_down_row_64.deinit();
+        p.pop25_decode.deinit();
         if (p.kda_hint8) |kp| for (kp) |x| x.deinit();
         p.signs_buf.deinit();
         p.xrot_f32.deinit();
@@ -717,13 +789,55 @@ fn fwhtQuantI8(p: *const Pipes, e: mtl.ComputeEncoder, in: Ref, rows: u32, k: u3
     e.dispatchGroups(mtl.Size.of(k / 128, rows, 1), mtl.Size.of(32, 1, 1));
 }
 
-fn hint8DecodeRun(p: *const Pipes, e: mtl.ComputeEncoder, w: Ref, s: Ref, out: Ref, rows: u32, n: u32, k: u32, ldo: u32) void {
+fn actRotH128I8Tok(p: *const Pipes, e: mtl.ComputeEncoder, in: Ref, rows: u32, k: u32, ldx: u32) void {
+    e.setPipeline(p.act_rot_h128_i8_tok);
+    e.setBuffer(in.buf, in.off, 0);
+    e.setBuffer(p.signs_buf, 0, 1);
+    e.setBuffer(p.act_i8, 0, 2);
+    e.setBuffer(p.act_sc, 0, 3);
+    e.setValue(FwhtArgs{ .rows = rows, .k = k, .ldx = ldx }, 4);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+fn actRotHwideF32(p: *const Pipes, e: mtl.ComputeEncoder, in: Ref, rows: u32, k: u32, ldx: u32) void {
+    e.setPipeline(p.act_rot_hwide_f32);
+    e.setBuffer(in.buf, in.off, 0);
+    e.setBuffer(p.signs_buf, 0, 1);
+    e.setBuffer(p.xrot_f32, 0, 2);
+    e.setValue(HwideArgs{ .rows = rows, .k = k, .ldx = ldx, .rot_width = rotWideWidth(k) }, 3);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+fn actRotHwideI8Tok(p: *const Pipes, e: mtl.ComputeEncoder, in: Ref, rows: u32, k: u32, ldx: u32) void {
+    e.setPipeline(p.act_rot_hwide_i8_tok);
+    e.setBuffer(in.buf, in.off, 0);
+    e.setBuffer(p.signs_buf, 0, 1);
+    e.setBuffer(p.act_i8, 0, 2);
+    e.setBuffer(p.act_sc, 0, 3);
+    e.setValue(HwideArgs{ .rows = rows, .k = k, .ldx = ldx, .rot_width = rotWideWidth(k) }, 4);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+fn hi8PrefillRowRun(p: *const Pipes, e: mtl.ComputeEncoder, w: Ref, s: Ref, out: Ref, rows: u32, n: u32, k: u32, ldy: u32) void {
+    const T: u32 = (rows + 63) / 64;
+    const NC: u32 = (n + 63) / 64;
+    e.setPipeline(p.hi8_prefill_row);
+    e.setBuffer(p.act_i8, 0, 0);
+    e.setBuffer(p.act_sc, 0, 1);
+    e.setBuffer(w.buf, w.off, 2);
+    e.setBuffer(s.buf, s.off, 3);
+    e.setBuffer(out.buf, out.off, 4);
+    e.setValue(MmArgs{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .ldy = @intCast(ldy), .experts = 1, .topk = 1, .lim = 0 }, 5);
+    e.dispatchGroups(mtl.Size.of(T * NC, 1, 1), mtl.Size.of(128, 1, 1));
+}
+
+fn hint8DecodeRun(p: *const Pipes, e: mtl.ComputeEncoder, w: Ref, s: Ref, out: Ref, rows: u32, n: u32, k: u32, ldo: u32, row_scale: i32) void {
     e.setPipeline(p.hint8_decode_u4);
     e.setBuffer(p.xrot_f32, 0, 0);
     e.setBuffer(w.buf, w.off, 1);
     e.setBuffer(s.buf, s.off, 2);
     e.setBuffer(out.buf, out.off, 3);
-    e.setValue(DecArgs{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .ldo = @intCast(ldo), .experts = 1, .topk = 1, .lim = 0 }, 4);
+    e.setValue(DecArgs{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .ldo = @intCast(ldo), .experts = 1, .topk = 1, .lim = 0, .row_scale = row_scale }, 4);
     e.dispatchGroups(mtl.Size.of((n + 3) / 4, 1, 1), mtl.Size.of(64, 1, 1));
 }
 
@@ -740,13 +854,18 @@ fn hint8MmNaxRun(p: *const Pipes, e: mtl.ComputeEncoder, w: Ref, s: Ref, out: Re
     e.dispatchGroups(mtl.Size.of(T * NC, 1, 1), mtl.Size.of(128, 1, 1));
 }
 
-/// Decode dense projection for HINT8_G128 (fuses multi-part stacks up to 6 parts into ONE launch!).
+/// Decode dense projection for HINT8_G128 / HI8_ROW / HI8_HWIDE (fuses multi-part stacks up to 6 parts into ONE launch!).
 pub fn denseDecode(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, in: Ref, ldx: u32, out: Ref, ldo: u32, rows: u32) void {
     std.debug.assert(rows <= 16);
-    fwhtF32(p, e, in, rows, q.k, ldx);
+    const row_scale: i32 = if (q.group == HI8_ROW_GROUP or q.group == HI8_HWIDE_GROUP) 1 else 0;
+    if (q.group == HI8_HWIDE_GROUP) {
+        actRotHwideF32(p, e, in, rows, q.k, ldx);
+    } else {
+        fwhtF32(p, e, in, rows, q.k, ldx);
+    }
     const nparts: usize = @as(usize, q.more) + 1;
     if (nparts == 1) {
-        return hint8DecodeRun(p, e, q.w, q.s, out, rows, q.n, q.k, ldo);
+        return hint8DecodeRun(p, e, q.w, q.s, out, rows, q.n, q.k, ldo, row_scale);
     }
     if (nparts <= 6) {
         var sa: StackArgs = .{
@@ -755,6 +874,7 @@ pub fn denseDecode(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, in: Ref, l
             .k = @intCast(q.k),
             .ldo = @intCast(ldo),
             .nparts = @intCast(nparts),
+            .row_scale = row_scale,
             .row_off = @splat(0),
             .row_end = @splat(0),
         };
@@ -777,13 +897,14 @@ pub fn denseDecode(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, in: Ref, l
     }
     for (0..nparts) |i| {
         const r = q.run(i);
-        hint8DecodeRun(p, e, r.w, r.s, out.at(@as(usize, r.row) * 2), rows, r.n, q.k, ldo);
+        hint8DecodeRun(p, e, r.w, r.s, out.at(@as(usize, r.row) * 2), rows, r.n, q.k, ldo, row_scale);
     }
 }
 
-/// Fused HINT8_G128 Gate + Up + Clipped SwiGLU decode (Dense MLP).
+/// Fused HINT8_G128 / HI8_ROW Gate + Up + Clipped SwiGLU decode (Dense MLP).
 pub fn denseGluDecode(p: *const Pipes, e: mtl.ComputeEncoder, gu: Affine, in: Ref, out: Ref, n: u32, rows: u32, lim: f32) void {
     std.debug.assert(gu.more == 1 and rows <= 16);
+    const row_scale: i32 = if (gu.group == HI8_ROW_GROUP or gu.group == HI8_HWIDE_GROUP) 1 else 0;
     fwhtF32(p, e, in, rows, gu.k, gu.k);
     const rg = gu.run(0);
     const ru = gu.run(1);
@@ -794,24 +915,35 @@ pub fn denseGluDecode(p: *const Pipes, e: mtl.ComputeEncoder, gu: Affine, in: Re
     e.setBuffer(ru.w.buf, ru.w.off, 3);
     e.setBuffer(ru.s.buf, ru.s.off, 4);
     e.setBuffer(out.buf, out.off, 5);
-    e.setValue(DecArgs{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(gu.k), .ldo = @intCast(n), .experts = 1, .topk = 1, .lim = lim }, 6);
+    e.setValue(DecArgs{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(gu.k), .ldo = @intCast(n), .experts = 1, .topk = 1, .lim = lim, .row_scale = row_scale }, 6);
     e.dispatchGroups(mtl.Size.of((n + 1) / 2, 1, 1), mtl.Size.of(64, 1, 1));
 }
 
-/// Prefill dense projection for HINT8_G128 via Direct-to-INT8 Metal 4.1 NAX (ONE FWHT+quant per chunk).
+/// Prefill dense projection for HI8_G128 (v0.8) or zero-drain HI8_ROW / HI8_HWIDE (v0.9) via Metal 4.1 NAX.
 pub fn densePrefill(p: *const Pipes, e: mtl.ComputeEncoder, q: Affine, in: Ref, ldx: u32, out: Ref, ldo: u32, rows: u32) void {
     if (rows <= 16) return denseDecode(p, e, q, in, ldx, out, ldo, rows);
+    const is_v09_row = q.group == HI8_ROW_GROUP or q.group == HI8_HWIDE_GROUP;
     const max_chunk: u32 = @intCast(@min(ACT_I8_BYTES / q.k, ACT_SC_BYTES / (4 * (q.k / 128))));
     var row0: u32 = 0;
     while (row0 < rows) {
         const nb = @min(max_chunk, rows - row0);
         const in_off = in.at(@as(usize, row0) * ldx * 2);
         const out_off = out.at(@as(usize, row0) * ldo * 2);
-        fwhtQuantI8(p, e, in_off, nb, q.k, ldx);
+        if (q.group == HI8_HWIDE_GROUP) {
+            actRotHwideI8Tok(p, e, in_off, nb, q.k, ldx);
+        } else if (q.group == HI8_ROW_GROUP) {
+            actRotH128I8Tok(p, e, in_off, nb, q.k, ldx);
+        } else {
+            fwhtQuantI8(p, e, in_off, nb, q.k, ldx);
+        }
         for (0..@as(usize, q.more) + 1) |i| {
             const r = q.run(i);
             const n_use: u32 = if (q.more == 0) q.n else r.n;
-            hint8MmNaxRun(p, e, r.w, r.s, out_off.at(@as(usize, r.row) * 2), nb, n_use, q.k, ldo);
+            if (is_v09_row) {
+                hi8PrefillRowRun(p, e, r.w, r.s, out_off.at(@as(usize, r.row) * 2), nb, n_use, q.k, ldo);
+            } else {
+                hint8MmNaxRun(p, e, r.w, r.s, out_off.at(@as(usize, r.row) * 2), nb, n_use, q.k, ldo);
+            }
         }
         row0 += nb;
     }
@@ -845,14 +977,16 @@ pub fn moeDecode(
     // 1. ONE FWHT128(x_in) serves BOTH shared expert gate/up AND all routed experts gate/up!
     fwhtF32(p, e, x_in, rows, D, D);
 
-    // 1b. FUSED Routed (HINT4_U4_LINEAR) + Shared (HINT8_G128) Gate+Up+SwiGLU in ONE dispatch!
+    // 1b. FUSED Routed (HINT4_U4_LINEAR / HI4_ROW_U4) + Shared (HINT8_G128 / HI8_ROW) Gate+Up+SwiGLU in ONE dispatch!
     const rg = w.sh_gate_up.run(0);
     const ru = w.sh_gate_up.run(1);
+    const gu_rs: i32 = (if (w.gate.group == HI4_ROW_GROUP) @as(i32, 1) else 0) |
+        (if (w.sh_gate_up.group == HI8_ROW_GROUP or w.sh_gate_up.group == HI8_HWIDE_GROUP) @as(i32, 2) else 0);
     const small_m = rows <= 4;
     e.setPipeline(if (small_m) p.hint4_moe_glu_decode_2c else p.hint4_moe_glu_decode_64);
     e.setBuffer(p.xrot_f32, 0, 0);
     bind(e, 1, .{ w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, id_buf, umem, ucount, act, rg.w, rg.s, ru.w, ru.s, acts });
-    e.setValue(DecArgs{ .rows = @intCast(rows), .n = @intCast(N), .k = @intCast(D), .ldo = @intCast(N), .experts = @intCast(experts), .topk = @intCast(topk), .lim = lim }, 16);
+    e.setValue(DecArgs{ .rows = @intCast(rows), .n = @intCast(N), .k = @intCast(D), .ldo = @intCast(N), .experts = @intCast(experts), .topk = @intCast(topk), .lim = lim, .row_scale = gu_rs }, 16);
     if (small_m) {
         e.dispatchGroups(mtl.Size.of((N + 1) / 2, slots + 1, 1), mtl.Size.of(32, rows, 1));
     } else {
@@ -860,6 +994,8 @@ pub fn moeDecode(
     }
 
     // 2. ONE dual FWHT128(act, acts) launch, then ONE FUSED Down dispatch!
+    const dn_rs: i32 = (if (w.down.group == HI4_ROW_GROUP) @as(i32, 1) else 0) |
+        (if (w.sh_down.group == HI8_ROW_GROUP or w.sh_down.group == HI8_HWIDE_GROUP) @as(i32, 2) else 0);
     const shared_xrot_off: usize = @as(usize, slots) * N * 4;
     fwhtF32Dual(p, e, act, slots, acts, rows, shared_xrot_off, N);
     e.setPipeline(if (small_m) p.hint4_moe_down_decode_2c else p.hint4_moe_down_decode_64);
@@ -867,7 +1003,7 @@ pub fn moeDecode(
     bind(e, 1, .{ w.down.w, w.down.s, w.down.b, id_buf, umem, ucount, ye });
     e.setBuffer(p.xrot_f32, shared_xrot_off, 8);
     bind(e, 9, .{ w.sh_down.w, w.sh_down.s, ys });
-    e.setValue(DecArgs{ .rows = @intCast(rows), .n = @intCast(D), .k = @intCast(N), .ldo = @intCast(D), .experts = @intCast(experts), .topk = @intCast(topk), .lim = 0 }, 12);
+    e.setValue(DecArgs{ .rows = @intCast(rows), .n = @intCast(D), .k = @intCast(N), .ldo = @intCast(D), .experts = @intCast(experts), .topk = @intCast(topk), .lim = 0, .row_scale = dn_rs }, 12);
     if (small_m) {
         e.dispatchGroups(mtl.Size.of((D + 1) / 2, slots + 1, 1), mtl.Size.of(32, rows, 1));
     } else {
@@ -896,15 +1032,24 @@ pub fn moePrefill(
     const bm_gu: u32 = if (n_pairs / experts < 200) 32 else 64;
     const bm_dn: u32 = if (n_pairs / experts < 64) 32 else 64;
 
-    // 1. Online FWHT128 + per-128 int8 quant of X [M, D]
-    fwhtQuantI8(p, e, x_in, M, D, D);
+    const is_v09_row = w.gate.group == HI4_ROW_GROUP;
 
-    // 2. Direct-to-INT8 NAX HINT4 gate+up+SwiGLU
+    // 1. Online FWHT128 + INT8 quant of X [M, D] (per-token for v0.9 zero-drain, per-128 for v0.8)
+    if (is_v09_row) {
+        actRotH128I8Tok(p, e, x_in, M, D, D);
+    } else {
+        fwhtQuantI8(p, e, x_in, M, D, D);
+    }
+
+    // 2. Direct-to-INT8 NAX HI4 gate+up+SwiGLU (zero-drain full-K for v0.9 HI4_ROW_U4)
     {
         const tiles = @min(n_pairs, (n_pairs + bm_gu - 1) / bm_gu + experts - 1);
         const ct_tot = (N + 31) / 32;
         const groups = (ct_tot + 31) / 32;
-        e.setPipeline(if (bm_gu == 64) p.hint4_gather_glu_64 else p.hint4_gather_glu_32);
+        e.setPipeline(if (is_v09_row)
+            (if (bm_gu == 64) p.moe_hi4_glu_row_64 else p.moe_hi4_glu_row_32)
+        else
+            (if (bm_gu == 64) p.hint4_gather_glu_64 else p.hint4_gather_glu_32));
         e.setBuffer(p.act_i8, 0, 0);
         e.setBuffer(p.act_sc, 0, 1);
         bind(e, 2, .{ w.gate.w, w.gate.s, w.gate.b, w.up.w, w.up.s, w.up.b, act, offsets, order });
@@ -912,15 +1057,22 @@ pub fn moePrefill(
         e.dispatchGroups(mtl.Size.of(groups * 32 * tiles, 1, 1), mtl.Size.of(128, 1, 1));
     }
 
-    // 3. Online FWHT128 + per-128 int8 quant of act [n_pairs, N]
-    fwhtQuantI8(p, e, act, n_pairs, N, N);
+    // 3. Online FWHT128 + INT8 quant of act [n_pairs, N]
+    if (is_v09_row) {
+        actRotH128I8Tok(p, e, act, n_pairs, N, N);
+    } else {
+        fwhtQuantI8(p, e, act, n_pairs, N, N);
+    }
 
-    // 4. Direct-to-INT8 NAX HINT4 down + scatter
+    // 4. Direct-to-INT8 NAX HI4 down + scatter (zero-drain full-K for v0.9 HI4_ROW_U4)
     {
         const tiles = @min(n_pairs, (n_pairs + bm_dn - 1) / bm_dn + experts - 1);
         const ct_tot = (D + 63) / 64;
         const groups = (ct_tot + 31) / 32;
-        e.setPipeline(if (bm_dn == 64) p.hint4_gather_scatter_64 else p.hint4_gather_scatter_32);
+        e.setPipeline(if (is_v09_row)
+            (if (bm_dn == 64) p.moe_hi4_down_row_64 else p.moe_hi4_down_row_32)
+        else
+            (if (bm_dn == 64) p.hint4_gather_scatter_64 else p.hint4_gather_scatter_32));
         e.setBuffer(p.act_i8, 0, 0);
         e.setBuffer(p.act_sc, 0, 1);
         bind(e, 2, .{ w.down.w, w.down.s, w.down.b, yp, offsets, order });

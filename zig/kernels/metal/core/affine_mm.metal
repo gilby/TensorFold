@@ -209,9 +209,9 @@ struct AmRows {
 #include "affine_mm_nonfinite.h"
 
 // One step's MMAs and group epilogues for the first TL of TM row fragments (TL < TM: a tile's tail, the rest dead).
-template <int TM, int TL>
+template <int TM, int TL, typename ScalePointer>
 inline void am_step(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>& rows, int k,
-                    const threadgroup bfloat* tile, const threadgroup float* sb, int tn, short2 home) {
+                    const threadgroup bfloat* tile, ScalePointer sb, int tn, short2 home) {
   frag<float> part[TL][2];
   TF_UNROLL
   for (short q = 0; q < 4; q++) { // the step's four 16-deep slices, every row fragment's chain interleaved
@@ -237,7 +237,7 @@ inline void am_step(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>& r
     }
     if ((q + 1) % (TF_GROUP / 16) == 0) { // a group's sums done: its scale, its bias times the row sums
       const int g = q / (TF_GROUP / 16);
-      const threadgroup float* sg = sb + g * 128;
+      const auto sg = sb + g * 128;
       TF_UNROLL
       for (short m = 0; m < TL; m++) {
         const float xr0 = rows.s[m][0][k / TF_GROUP + g], xr1 = rows.s[m][1][k / TF_GROUP + g];

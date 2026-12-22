@@ -105,7 +105,7 @@ pub fn encodeGdpProj(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp) void 
     if (sc.rows >= 17 and g.qkvg_fused.raw_freed) {
         denseUnpack(k, e, sc.ref("x_mixer"), g.qkvg_fused, sc.ref("qkvg"), false, da, null, sc.ref("lbf11_unpack"));
     } else {
-        k.denseEx(e, sc.ref("x_mixer"), sc.ref("x_mixer_aux"), x.auxMode(sc.rows), g.qkvg_fused, sc.ref("qkvg"), false, false, da, null);
+        denseMat(x, e, sc.ref("x_mixer"), sc.ref("x_mixer_aux"), x.auxMode(sc.rows), g.qkvg_fused, sc.ref("qkvg"), false, false, da);
     }
 }
 
@@ -287,13 +287,13 @@ pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst
         }
         return;
     }
-    x.k.denseEx(e, x.sc.ref("x_mixer"), x.sc.ref("x_mixer_aux"), x.auxMode(rows), d.qkv_fused, dst, false, false, .{
+    denseMat(x, e, x.sc.ref("x_mixer"), x.sc.ref("x_mixer_aux"), x.auxMode(rows), d.qkv_fused, dst, false, false, .{
         .K = H,
         .N = stride,
         .rows = rows,
         .x_stride = H,
         .y_stride = stride,
-    }, null);
+    });
 }
 
 pub fn encodeDsaProj(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u32, stride: u32) void {

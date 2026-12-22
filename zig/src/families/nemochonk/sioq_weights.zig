@@ -323,6 +323,12 @@ pub const SioqStore = struct {
         return true;
     }
 
+    /// Optionally loads a pre-fused dense linear projection if present in the SiOQ index.
+    pub fn tryGetLinear(st: *SioqStore, name: []const u8, want_n: u32, want_k: u32) !?abi.DenseWeight {
+        if (st.lookupLinear(name) == null) return null;
+        return try st.getLinear(name, want_n, want_k);
+    }
+
     /// Loads one dense linear projection (`HI6_LUT64`, `HI6_G128`, or `NATIVE_BF16`) zero-copy.
     pub fn getLinear(st: *SioqStore, name: []const u8, want_n: u32, want_k: u32) !abi.DenseWeight {
         const d = st.lookupLinear(name) orelse {

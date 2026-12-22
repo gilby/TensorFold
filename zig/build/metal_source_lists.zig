@@ -55,6 +55,8 @@ pub const nemochonk_kernels = [_][]const u8{
     "dflash2_lbf11.metal",
     "vision.metal",
     "nc_sioq.metal",
+    "nc_sioq_bf16.metal",
+    "nc_sioq_nax.metal",
     "nc_sioq_mxfp4.metal",
 };
 

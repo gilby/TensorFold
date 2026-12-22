@@ -10,6 +10,7 @@ const taps_mod = @import("taps.zig");
 const State = @import("state.zig").State;
 const Scratch = @import("round.zig").Scratch;
 const vision = @import("vision.zig");
+const sioq_k = @import("sioq.zig");
 
 const Ref = kernels.Ref;
 const sync = layer.sync;
@@ -315,6 +316,21 @@ pub fn encodeMtpExLogits(
         const head_w = m.head.lm_head;
         if (logits_row == 0xFFFFFFFF and head_w.sioq == null) {
             k.lmheadArgmaxR1(e, last_h, head_w, sc.ref("argmax_part"), tok_dst, H, @min(draft_vocab, c.vocab));
+        } else if (logits_row == 0xFFFFFFFF and head_w.sioq != null) {
+            // Linear MTP draft: slice first `draft_vocab` (32K) rows of SiOQ lm_head.
+            const dv: u32 = @min(draft_vocab, c.vocab);
+            const logits_dst = sc.ref("logits");
+            const part_dst = sc.ref("argmax_part");
+            const sq_sc = &(sc.sioq_sc orelse @panic("nemochonk: SIOQ scratch not initialized"));
+            sioq_k.encodeSioq(&k.sioq, sq_sc, e, sioq_k.sliceRows(head_w.sioq.?, dv), last_h, logits_dst, true, .{
+                .K = H,
+                .N = dv,
+                .rows = 1,
+                .x_stride = H,
+                .y_stride = dv,
+            });
+            sync(e);
+            k.argmaxF32(e, logits_dst, part_dst, tok_dst, 1, dv);
         } else {
             const lrow: usize = if (logits_row == 0xFFFFFFFF) 0 else @min(logits_row, sc.logits_rows_max - 1);
             const logits_dst = sc.ref("logits").at(lrow * c.vocab * 4);

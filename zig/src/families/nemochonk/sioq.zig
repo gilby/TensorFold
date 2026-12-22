@@ -14,6 +14,15 @@ pub const GemmArgs = extern struct {
     rate_q4: u32 = 0,
 };
 
+pub const Bf16GemmArgs = extern struct {
+    M: u32,
+    N: u32,
+    K: u32,
+    y_stride: u32,
+    clamp_scale: f32 = 0.0,
+    _pad: u32 = 0,
+};
+
 pub const QuantArgs = extern struct {
     M: u32,
     K: u32,
@@ -46,7 +55,14 @@ pub const Pipelines = struct {
     cast_bf16: mtl.Pipeline,
     f32_top6_part: mtl.Pipeline,
     hi6_lut64_decode: mtl.Pipeline,
+    hi6_lut64_decode_bf16: mtl.Pipeline,
+    hi6_lut64_decode_f32_tg: mtl.Pipeline,
     hi6_lut64_prefill: ?mtl.Pipeline = null,
+    hi6_lut64_prefill_bf16: ?mtl.Pipeline = null,
+    hi6_lut64_nax_m8_bf16: ?mtl.Pipeline = null,
+    hi6_lut64_nax_m8_f32: ?mtl.Pipeline = null,
+    hi6_lut64_nax_m16_bf16: ?mtl.Pipeline = null,
+    hi6_lut64_nax_m16_f32: ?mtl.Pipeline = null,
     hi6_g128_decode: mtl.Pipeline,
     hi6_g128_prefill: ?mtl.Pipeline = null,
     mxfp4_decode_f32: mtl.Pipeline,
@@ -60,7 +76,14 @@ pub const Pipelines = struct {
             .cast_bf16 = try mtl.Pipeline.init(dev, lib, "nc_sioq_f32_to_bf16", false),
             .f32_top6_part = try mtl.Pipeline.init(dev, lib, "nc_sioq_f32_top6_part", false),
             .hi6_lut64_decode = try mtl.Pipeline.init(dev, lib, "k_sioq_hi6_lut64_decode", false),
+            .hi6_lut64_decode_bf16 = try mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_lut64_decode_bf16", false),
+            .hi6_lut64_decode_f32_tg = try mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_lut64_decode_f32_tg", false),
             .hi6_lut64_prefill = if (use_nax) mtl.Pipeline.init(dev, lib, "k_sioq_hi6_lut64_prefill", false) catch null else null,
+            .hi6_lut64_prefill_bf16 = if (use_nax) mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_lut64_prefill_bf16", false) catch null else null,
+            .hi6_lut64_nax_m8_bf16 = if (use_nax) mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_lut64_nax_m8_bf16", false) catch null else null,
+            .hi6_lut64_nax_m8_f32 = if (use_nax) mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_lut64_nax_m8_f32", false) catch null else null,
+            .hi6_lut64_nax_m16_bf16 = if (use_nax) mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_lut64_nax_m16_bf16", false) catch null else null,
+            .hi6_lut64_nax_m16_f32 = if (use_nax) mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_lut64_nax_m16_f32", false) catch null else null,
             .hi6_g128_decode = try mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_g128_decode", false),
             .hi6_g128_prefill = if (use_nax) mtl.Pipeline.init(dev, lib, "nc_sioq_hi6_g128_prefill", false) catch null else null,
             .mxfp4_decode_f32 = try mtl.Pipeline.init(dev, lib, "nc_sioq_mxfp4_decode_f32", false),
@@ -74,7 +97,14 @@ pub const Pipelines = struct {
         p.cast_bf16.deinit();
         p.f32_top6_part.deinit();
         p.hi6_lut64_decode.deinit();
+        p.hi6_lut64_decode_bf16.deinit();
+        p.hi6_lut64_decode_f32_tg.deinit();
         if (p.hi6_lut64_prefill) |x| x.deinit();
+        if (p.hi6_lut64_prefill_bf16) |x| x.deinit();
+        if (p.hi6_lut64_nax_m8_bf16) |x| x.deinit();
+        if (p.hi6_lut64_nax_m8_f32) |x| x.deinit();
+        if (p.hi6_lut64_nax_m16_bf16) |x| x.deinit();
+        if (p.hi6_lut64_nax_m16_f32) |x| x.deinit();
         p.hi6_g128_decode.deinit();
         if (p.hi6_g128_prefill) |x| x.deinit();
         p.mxfp4_decode_f32.deinit();
@@ -222,24 +252,81 @@ pub fn encodeSioq(
     const dst_buf = if (direct_f32) y.buf else sc.out_f32;
     const dst_off = if (direct_f32) y.off else 0;
 
-    // 2. Dispatch HI6_LUT64 or uniform HI6_G128 (NAX prefill for M >= 9 when available, else <=8-row decode chunks).
+    // 2. Direct strided BF16 fast path for HI6_LUT64 (eliminates out_f32 scratch + cast_bf16 barrier).
+    if (!f32_out and mat.kind == .hi6_lut64) {
+        if (M >= 2 and M <= 8 and K >= 512) {
+            if (pipes.hi6_lut64_nax_m8_bf16) |p| {
+                e.setPipeline(p);
+                e.setBuffer(sc.act_i8, 0, 0);
+                e.setBuffer(sc.act_scales, 0, 1);
+                e.setBuffer(mat.codes.buf, mat.codes.off, 2);
+                e.setBuffer(mat.scales.buf, mat.scales.off, 3);
+                e.setBuffer(y.buf, y.off, 4);
+                e.setValue(Bf16GemmArgs{ .M = M, .N = N, .K = K, .y_stride = a.y_stride, .clamp_scale = a.clamp_scale }, 5);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(N, 16), 1, 1), mtl.Size.of(128, 1, 1));
+                return;
+            }
+        } else if (M >= 9 and M <= 16 and K >= 512) {
+            if (pipes.hi6_lut64_nax_m16_bf16) |p| {
+                e.setPipeline(p);
+                e.setBuffer(sc.act_i8, 0, 0);
+                e.setBuffer(sc.act_scales, 0, 1);
+                e.setBuffer(mat.codes.buf, mat.codes.off, 2);
+                e.setBuffer(mat.scales.buf, mat.scales.off, 3);
+                e.setBuffer(y.buf, y.off, 4);
+                e.setValue(Bf16GemmArgs{ .M = M, .N = N, .K = K, .y_stride = a.y_stride, .clamp_scale = a.clamp_scale }, 5);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(N, 16), 1, 1), mtl.Size.of(128, 1, 1));
+                return;
+            }
+        } else if (M >= 17) {
+            if (pipes.hi6_lut64_prefill_bf16) |p| {
+                e.setPipeline(p);
+                e.setBuffer(sc.act_i8, 0, 0);
+                e.setBuffer(sc.act_scales, 0, 1);
+                e.setBuffer(mat.codes.buf, mat.codes.off, 2);
+                e.setBuffer(mat.scales.buf, mat.scales.off, 3);
+                e.setBuffer(y.buf, y.off, 4);
+                e.setValue(Bf16GemmArgs{ .M = M, .N = N, .K = K, .y_stride = a.y_stride, .clamp_scale = a.clamp_scale }, 5);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(N, 64), ceilDiv(M, 64), 1), mtl.Size.of(128, 1, 1));
+                return;
+            }
+        }
+        encodeHi6DecodeBf16Chunked(pipes.hi6_lut64_decode_bf16, sc, e, mat, y.buf, y.off, M, N, K, a.y_stride, a.clamp_scale);
+        return;
+    }
+
+    // 2b. Dispatch HI6_LUT64 (FP32) or uniform HI6_G128 (Small-M NAX for M=3..16, 64x64 NAX prefill for M>=17).
     switch (mat.kind) {
         .hi6_lut64 => {
-            if (M >= 9) {
-                if (pipes.hi6_lut64_prefill) |p| {
-                    e.setPipeline(p);
-                    e.setBuffer(sc.act_i8, 0, 0);
-                    e.setBuffer(sc.act_scales, 0, 1);
-                    e.setBuffer(mat.codes.buf, mat.codes.off, 2);
-                    e.setBuffer(mat.scales.buf, mat.scales.off, 3);
-                    e.setBuffer(dst_buf, dst_off, 4);
-                    e.setValue(GemmArgs{ .M = M, .N = N, .K = K }, 5);
-                    e.dispatchGroups(mtl.Size.of(ceilDiv(N, 64), ceilDiv(M, 64), 1), mtl.Size.of(128, 1, 1));
-                } else {
-                    encodeHi6DecodeChunked(pipes.hi6_lut64_decode, sc, e, mat, dst_buf, dst_off, M, N, K);
-                }
+            if (M >= 3 and M <= 8 and K >= 512 and pipes.hi6_lut64_nax_m8_f32 != null) {
+                e.setPipeline(pipes.hi6_lut64_nax_m8_f32.?);
+                e.setBuffer(sc.act_i8, 0, 0);
+                e.setBuffer(sc.act_scales, 0, 1);
+                e.setBuffer(mat.codes.buf, mat.codes.off, 2);
+                e.setBuffer(mat.scales.buf, mat.scales.off, 3);
+                e.setBuffer(dst_buf, dst_off, 4);
+                e.setValue(GemmArgs{ .M = M, .N = N, .K = K }, 5);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(N, 16), 1, 1), mtl.Size.of(128, 1, 1));
+            } else if (M >= 9 and M <= 16 and K >= 512 and pipes.hi6_lut64_nax_m16_f32 != null) {
+                e.setPipeline(pipes.hi6_lut64_nax_m16_f32.?);
+                e.setBuffer(sc.act_i8, 0, 0);
+                e.setBuffer(sc.act_scales, 0, 1);
+                e.setBuffer(mat.codes.buf, mat.codes.off, 2);
+                e.setBuffer(mat.scales.buf, mat.scales.off, 3);
+                e.setBuffer(dst_buf, dst_off, 4);
+                e.setValue(GemmArgs{ .M = M, .N = N, .K = K }, 5);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(N, 16), 1, 1), mtl.Size.of(128, 1, 1));
+            } else if (M >= 17 and pipes.hi6_lut64_prefill != null) {
+                e.setPipeline(pipes.hi6_lut64_prefill.?);
+                e.setBuffer(sc.act_i8, 0, 0);
+                e.setBuffer(sc.act_scales, 0, 1);
+                e.setBuffer(mat.codes.buf, mat.codes.off, 2);
+                e.setBuffer(mat.scales.buf, mat.scales.off, 3);
+                e.setBuffer(dst_buf, dst_off, 4);
+                e.setValue(GemmArgs{ .M = M, .N = N, .K = K }, 5);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(N, 64), ceilDiv(M, 64), 1), mtl.Size.of(128, 1, 1));
             } else {
-                encodeHi6DecodeChunked(pipes.hi6_lut64_decode, sc, e, mat, dst_buf, dst_off, M, N, K);
+                encodeHi6DecodeChunked(pipes.hi6_lut64_decode_f32_tg, sc, e, mat, dst_buf, dst_off, M, N, K);
             }
         },
         .hi6_g128 => {
@@ -271,6 +358,34 @@ pub fn encodeSioq(
         e.setBuffer(y.buf, y.off, 1);
         e.setValue(CastArgs{ .M = M, .N = N, .y_stride = a.y_stride, .clamp_scale = a.clamp_scale }, 2);
         e.dispatchGroups(mtl.Size.of(ceilDiv(N, 256), M, 1), mtl.Size.of(256, 1, 1));
+    }
+}
+
+fn encodeHi6DecodeBf16Chunked(
+    pipe: mtl.Pipeline,
+    sc: *const Scratch,
+    e: mtl.ComputeEncoder,
+    mat: SioqMat,
+    dst_buf: mtl.Buffer,
+    dst_off: usize,
+    M: u32,
+    N: u32,
+    K: u32,
+    y_stride: u32,
+    clamp_scale: f32,
+) void {
+    const nb = K >> 7;
+    e.setPipeline(pipe);
+    var m0: u32 = 0;
+    while (m0 < M) : (m0 += 8) {
+        const mc: u32 = @min(8, M - m0);
+        e.setBuffer(sc.act_i8, @as(usize, m0) * K, 0);
+        e.setBuffer(sc.act_scales, @as(usize, m0) * nb * 4, 1);
+        e.setBuffer(mat.codes.buf, mat.codes.off, 2);
+        e.setBuffer(mat.scales.buf, mat.scales.off, 3);
+        e.setBuffer(dst_buf, dst_off + @as(usize, m0) * y_stride * 2, 4);
+        e.setValue(Bf16GemmArgs{ .M = mc, .N = N, .K = K, .y_stride = y_stride, .clamp_scale = clamp_scale }, 5);
+        e.dispatchGroups(mtl.Size.of(ceilDiv(N, 8), 1, 1), mtl.Size.of(128, 1, 1));
     }
 }
 

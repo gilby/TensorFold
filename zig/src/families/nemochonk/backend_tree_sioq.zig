@@ -8,7 +8,7 @@ const forward = @import("forward.zig");
 const layer = @import("layer.zig");
 const sioq_k = @import("sioq.zig");
 
-pub const sioq_max_drafts: u32 = 3;
+pub const sioq_max_drafts: u32 = 6;
 
 pub fn encodeShortlistTop6(
     k: *const kernels.Kernels,

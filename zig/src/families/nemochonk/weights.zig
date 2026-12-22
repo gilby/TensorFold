@@ -94,10 +94,14 @@ pub const Moe = struct {
     shared_w1: DenseWeight, // [4096, 3072] exact BF16
     shared_w2: DenseWeight, // [3072, 4096] exact BF16
     table: mtl.Buffer, // ExpertPtrs[512] in Private+Untracked GPU memory
-    slab: ?mtl.Buffer = null, // optional contiguous 16B-aligned Private+Untracked MXFP4 slab
-    slab_w1s_off: usize = 0,
-    slab_w2_off: usize = 0,
-    slab_w2s_off: usize = 0,
+    slab: ?SlabRefs = null, // contiguous MXFP4 slab (zero-copy SiOQ shard refs or Private+Untracked slab)
+
+    pub const SlabRefs = struct {
+        w1p: Ref,
+        w1s: Ref,
+        w2p: Ref,
+        w2s: Ref,
+    };
 };
 
 pub const Block = struct {
@@ -262,24 +266,27 @@ fn loadMoe(c: *const Config, prefix: []const u8, has_wide: bool, has_shortcut: b
     const staging = try device.buffer(table_bytes, mtl.ResourceOptions.shared);
     errdefer staging.deinit();
     const rows = staging.slice(kernels.ExpertPtrs, E);
-    var slab: ?mtl.Buffer = null;
-    var slab_w1s_off: usize = 0;
-    var slab_w2_off: usize = 0;
-    var slab_w2s_off: usize = 0;
+    var slab: ?Moe.SlabRefs = null;
     if (opts.sioq) |sq| {
         const pair = try sq.getMxfp4ExpertPair(prefix, E, I, L);
         sioq_load.fillExpertRows(pair, rows);
+        slab = sioq_load.slabRefs(pair);
     } else if (opts.private_experts) {
         const w1_e: usize = @as(usize, I) * (L / 2);
         const w1s_e: usize = @as(usize, I) * (L / 32);
         const w2_e: usize = @as(usize, L) * (I / 2);
         const w2s_e: usize = @as(usize, L) * (I / 32);
-        slab_w1s_off = @as(usize, E) * w1_e;
-        slab_w2_off = slab_w1s_off + @as(usize, E) * w1s_e;
-        slab_w2s_off = slab_w2_off + @as(usize, E) * w2_e;
+        const slab_w1s_off = @as(usize, E) * w1_e;
+        const slab_w2_off = slab_w1s_off + @as(usize, E) * w1s_e;
+        const slab_w2s_off = slab_w2_off + @as(usize, E) * w2_e;
         const sb = try p.owned.allocBuf(device, slab_w2s_off + @as(usize, E) * w2s_e);
         const base_addr = sb.gpuAddress();
-        slab = sb;
+        slab = .{
+            .w1p = .{ .buf = sb, .off = 0 },
+            .w1s = .{ .buf = sb, .off = slab_w1s_off },
+            .w2p = .{ .buf = sb, .off = slab_w2_off },
+            .w2s = .{ .buf = sb, .off = slab_w2s_off },
+        };
         for (0..E) |ei| {
             const e: u32 = @intCast(ei);
             const w1p = try src.get(try fmt(&b, "{s}.experts.{d}.w1.weight", .{ prefix, e }), .u8, &.{ I, L / 2 });
@@ -335,9 +342,6 @@ fn loadMoe(c: *const Config, prefix: []const u8, has_wide: bool, has_shortcut: b
             .shared_w2 = sw2_w,
             .table = table,
             .slab = slab,
-            .slab_w1s_off = slab_w1s_off,
-            .slab_w2_off = slab_w2_off,
-            .slab_w2s_off = slab_w2s_off,
         };
     }
     const gd_fused = try p.fused(&.{ gate, dp }, H);
@@ -355,9 +359,6 @@ fn loadMoe(c: *const Config, prefix: []const u8, has_wide: bool, has_shortcut: b
         .shared_w2 = sw2_w,
         .table = table,
         .slab = slab,
-        .slab_w1s_off = slab_w1s_off,
-        .slab_w2_off = slab_w2_off,
-        .slab_w2s_off = slab_w2s_off,
     };
 }
 
@@ -481,7 +482,7 @@ pub const Model = struct {
         const frd = precomputeReadSc(frl_t);
         const fnorm = try packer.copyPrivate(try src.get("norm.weight", .bf16, &.{H}));
         if (opts.sioq) |sq| {
-            m.head = try sioq_load.loadHead(&c, sq, tok_emb, frl, frd, fnorm);
+            m.head = try sioq_load.loadHead(gpa, device, &c, sq, opts, &packer, tok_emb, frl, frd, fnorm);
         } else {
             const lmh = try src.get("output.weight", .bf16, &.{ c.vocab, H });
             const temp_heads = (opts.lbf11_k != null);

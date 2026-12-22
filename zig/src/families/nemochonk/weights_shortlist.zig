@@ -140,3 +140,75 @@ pub fn build(
         .temp_buf = if (temporary) dst_buf else null,
     };
 }
+
+/// Build a 65,536-row Hybrid ASCII draft head subset directly from a SiOQ `HI6_LUT64`/`HI6_G128` lm_head.
+pub fn buildSioq(
+    gpa: std.mem.Allocator,
+    device: mtl.Device,
+    io: ?std.Io,
+    dir: []const u8,
+    lm_sioq: kernels.DenseWeight,
+    packer: *pack.Packer,
+) !Result {
+    const mat = lm_sioq.sioq orelse return .{ .head = lm_sioq };
+    const vocab = mat.n;
+    const K = mat.k;
+    const target: u32 = @min(shortlist_vocab, vocab);
+    const ids_opt = if (io != null and dir.len > 0)
+        try parseHybridShortlist(gpa, io.?, dir, vocab, target)
+    else
+        null;
+    const ids = ids_opt orelse return .{ .head = lm_sioq };
+    defer gpa.free(ids);
+
+    const code_row_bytes: usize = @as(usize, K >> 2) * 3;
+    const scale_row_bytes: usize = @as(usize, K >> 7) * 2;
+    const lut_hdr: usize = if (mat.kind == .hi6_lut64) 64 else 0;
+
+    const dst_codes = try packer.owned.allocBuf(device, @as(usize, target) * code_row_bytes);
+    const dst_scales = try packer.owned.allocBuf(device, lut_hdr + @as(usize, target) * scale_row_bytes);
+
+    if (lut_hdr > 0) {
+        try packer.blits.append(packer.gpa, .{
+            .src = mat.scales,
+            .dst = .{ .buf = dst_scales, .off = 0 },
+            .bytes = lut_hdr,
+        });
+    }
+
+    var i: usize = 0;
+    while (i < ids.len) {
+        const start_row = ids[i];
+        var run: usize = 1;
+        while (i + run < ids.len and ids[i + run] == start_row + run) : (run += 1) {}
+        try packer.blits.append(packer.gpa, .{
+            .src = mat.codes.at(@as(usize, start_row) * code_row_bytes),
+            .dst = .{ .buf = dst_codes, .off = i * code_row_bytes },
+            .bytes = run * code_row_bytes,
+        });
+        try packer.blits.append(packer.gpa, .{
+            .src = mat.scales.at(lut_hdr + @as(usize, start_row) * scale_row_bytes),
+            .dst = .{ .buf = dst_scales, .off = lut_hdr + i * scale_row_bytes },
+            .bytes = run * scale_row_bytes,
+        });
+        i += run;
+    }
+
+    const lut_opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+    const lut_buf = try device.buffer(@as(usize, target) * 4, lut_opts);
+    @memcpy(lut_buf.slice(u32, target), ids);
+    var draft_mat = mat;
+    draft_mat.n = target;
+    draft_mat.codes = .{ .buf = dst_codes, .off = 0 };
+    draft_mat.scales = .{ .buf = dst_scales, .off = 0 };
+    return .{
+        .head = .{
+            .w = .{ .buf = dst_codes, .off = 0 },
+            .N = target,
+            .K = K,
+            .sioq = draft_mat,
+        },
+        .lut_buf = lut_buf,
+        .lut_len = target,
+    };
+}

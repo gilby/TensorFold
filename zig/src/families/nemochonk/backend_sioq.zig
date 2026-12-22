@@ -2,20 +2,20 @@
 const lanes = @import("lanes");
 
 pub const nano_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 11.00 },
-    .{ .width = 2, .ms = 12.75 },
-    .{ .width = 3, .ms = 14.40 },
-    .{ .width = 4, .ms = 16.00 },
-    .{ .width = 5, .ms = 17.85 },
-    .{ .width = 6, .ms = 19.70 },
-    .{ .width = 8, .ms = 23.80 },
-    .{ .width = 12, .ms = 33.50 },
-    .{ .width = 16, .ms = 42.50 },
+    .{ .width = 1, .ms = 7.40 },
+    .{ .width = 2, .ms = 8.20 },
+    .{ .width = 3, .ms = 8.80 },
+    .{ .width = 4, .ms = 9.35 },
+    .{ .width = 5, .ms = 9.80 },
+    .{ .width = 6, .ms = 10.25 },
+    .{ .width = 8, .ms = 11.00 },
+    .{ .width = 12, .ms = 13.00 },
+    .{ .width = 16, .ms = 15.20 },
 };
 
 pub const verify_ms_table = [17]f32{
-    11.00, 11.00, 12.75, 14.40, 16.00, 17.85, 19.70, 21.75, 23.80,
-    26.20, 28.60, 31.05, 33.50, 35.75, 38.00, 40.25, 42.50,
+    8.38,  8.38,  9.35,  10.25, 11.05, 11.75, 12.45, 13.15, 13.85,
+    14.60, 15.35, 16.10, 16.80, 17.55, 18.30, 19.05, 19.80,
 };
 
 pub const ShortlistChoice = struct {
@@ -61,11 +61,11 @@ pub fn modelFactsFull(
             .mtp = true,
             .speculate = true,
             .speculate_early = false,
-            .plain_guard = is_sioq,
+            .plain_guard = false,
             .head_trees = false,
             .shared_trees = false,
-            .drafts = if (is_sioq and !sioq_tree_mtp) 3 else 15,
-            .mtp_step_ms = if (is_large) 1.05 else if (is_sioq) 0.85 else 0.58,
+            .drafts = if (is_sioq and !sioq_tree_mtp) 6 else 15,
+            .mtp_step_ms = if (is_large) 1.05 else if (is_sioq) 0.35 else 0.58,
             .window_costs = if (is_large) flash_window_costs else if (is_sioq) &nano_window_costs else mtp_window_costs,
             .lane_costs = if (is_large) flash_lane_costs else if (is_sioq) &nano_window_costs else mtp_lane_costs,
             .draft_prior = mtp_prior,

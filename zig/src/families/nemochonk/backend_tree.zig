@@ -213,8 +213,8 @@ pub fn growDynamicTree(
         .has_lut = has_lut,
         .node_prune = cfg.node_prune,
         .stop_thresh = cfg.stop_thresh,
-        .verify_base_ms = if (is_large) 33.5 else if (is_sioq_head) 11.0 else 0.0,
-        .verify_slope_ms = if (is_large) 2.25 else if (is_sioq_head) 1.95 else 0.0,
+        .verify_base_ms = if (is_large) 33.5 else if (is_sioq_head) 6.80 else 0.0,
+        .verify_slope_ms = if (is_large) 2.25 else if (is_sioq_head) 0.58 else 0.0,
     };
 
     const cb1_levels: u32 = if (max_nodes == 0) 0 else @min(@as(u32, cfg.max_depth), @max(@min(cfg.cb1_levels, 4), 1));
@@ -265,7 +265,10 @@ pub fn growDynamicTree(
     const st_full = &sc.mtp_tree_state.slice(TreeStateFull, 1)[0];
     const st_hdr = &st_full.hdr;
     var cur_d: u32 = cb1_levels;
-    var draft_ms: f32 = 0.8 + 0.65 * @as(f32, @floatFromInt(cb1_levels - 1));
+    var draft_ms: f32 = if (is_sioq_head)
+        0.75 + 0.55 * @as(f32, @floatFromInt(cb1_levels - 1))
+    else
+        0.8 + 0.65 * @as(f32, @floatFromInt(cb1_levels - 1));
 
     // CB 2 (mid levels, e.g. d=2..3 when cb1_levels==2): ONLY if frontier survives above cb2_thresh!
     if (cur_d < 4 and cur_d < cfg.max_depth and st_hdr.flen > 0 and st_hdr.best_fp >= cfg.cb2_thresh) {

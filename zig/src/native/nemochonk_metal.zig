@@ -173,7 +173,6 @@ const Host = struct {
     fn snapBytes(ptr: *anyopaque, at: u32) u64 {
         const h: *Host = @ptrCast(@alignCast(ptr));
         const m = h.metal.?;
-        m.sioq_tree_mtp = sioq_tree_mtp;
         const df2: u64 = if (h.dflash2) |d| d.snapBytes(at) else 0;
         return family.snapshot.bound(&h.graph.?.c, at, m.use_mtp) + df2;
     }
@@ -182,7 +181,6 @@ const Host = struct {
         const h: *Host = @ptrCast(@alignCast(ptr));
         const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NemochonkSnapshotOwner));
         const m = h.metal.?;
-        m.sioq_tree_mtp = sioq_tree_mtp;
         try m.finishPendingDraft();
         try m.flushPendingCommit();
         const slot = try m.find(stream);
@@ -203,7 +201,6 @@ const Host = struct {
         const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NemochonkSnapshotOwner));
         const snap: *const family.snapshot.Snap = @ptrCast(@alignCast(saved));
         const m = h.metal.?;
-        m.sioq_tree_mtp = sioq_tree_mtp;
         if (h.dflash2 != null and snap.at > 0 and snap.df2 == null and stream.drafts) return error.SnapshotIncompatible;
         const slot = m.find(stream) catch try m.acquire(stream);
         try family.snapshot.restore(&m.state, slot, snap, m.hLastBytes(slot), m.logits(slot));

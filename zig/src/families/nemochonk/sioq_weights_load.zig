@@ -95,7 +95,7 @@ pub fn loadMoeHead(
     up_proj: DenseWeight,
     shared_w1: DenseWeight,
     shared_w2: DenseWeight,
-    rows_pair: sioq_w.Mxfp4ExpertPair,
+    rows_pair: sioq_w.Mxfp4Pair,
 } {
     var b: [160]u8 = undefined;
     const H = c.hidden;
@@ -114,7 +114,7 @@ pub fn loadMoeHead(
     };
 }
 
-pub fn fillExpertRows(pair: sioq_w.Mxfp4ExpertPair, rows: []kernels.ExpertPtrs) void {
+pub fn fillExpertRows(pair: sioq_w.Mxfp4Pair, rows: []kernels.ExpertPtrs) void {
     const w1p_base = pair.w1_codes.gpuAddress();
     const w1s_base = pair.w1_scales.gpuAddress();
     const w2p_base = pair.w2_codes.gpuAddress();
@@ -129,7 +129,7 @@ pub fn fillExpertRows(pair: sioq_w.Mxfp4ExpertPair, rows: []kernels.ExpertPtrs) 
     }
 }
 
-pub fn slabRefs(pair: sioq_w.Mxfp4ExpertPair) weights.Moe.SlabRefs {
+pub fn slabRefs(pair: sioq_w.Mxfp4Pair) weights.Moe.SlabRefs {
     return .{
         .w1p = pair.w1_codes,
         .w1s = pair.w1_scales,

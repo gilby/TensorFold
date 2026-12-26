@@ -27,6 +27,7 @@ pub const moe = @import("moe.zig");
 pub const forward = @import("forward.zig");
 pub const round_prof = @import("round_clock_prof.zig");
 pub const prompt = @import("prompt.zig");
+pub const prompt_chunk = @import("prompt_chunk.zig");
 pub const prompt_layer = @import("prompt_layer.zig");
 pub const prompt_scratch = @import("prompt_scratch.zig");
 pub const dspark = @import("dspark.zig");
@@ -65,10 +66,12 @@ pub const tail_input = @import("tail_input.zig");
 pub const tail_target = @import("tail_target.zig");
 pub const shared_nax_funnel = @import("shared_nax_funnel.zig");
 pub const sioq_dynamoe = @import("sioq_dynamoe.zig");
+pub const ane_shared = @import("ane_shared.zig");
 
 test {
     _ = fsr;
     _ = sioq_dynamoe;
+    _ = ane_shared;
     _ = @import("ssd_macro_test.zig");
     _ = @import("published_admission_test.zig");
     _ = @import("shared_nax_funnel_test.zig");
@@ -83,7 +86,7 @@ test {
     _ = forward;
     _ = prompt;
     _ = prompt_layer;
-    _ = @import("prompt_chunk.zig");
+    _ = prompt_chunk;
     _ = prompt_scratch;
     _ = pipelines.fp8_tile;
     _ = pipelines.fp8_mma;

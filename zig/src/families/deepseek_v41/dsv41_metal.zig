@@ -35,6 +35,7 @@ pub const moe = impl.moe;
 pub const forward = impl.forward;
 pub const round_prof = impl.round_prof;
 pub const prompt = impl.prompt;
+pub const prompt_chunk = impl.prompt_chunk;
 pub const prompt_layer = impl.prompt_layer;
 pub const prompt_scratch = impl.prompt_scratch;
 pub const dspark = impl.dspark;
@@ -72,6 +73,7 @@ pub const exl3_fixture = impl.exl3_fixture;
 pub const tail_input = impl.tail_input;
 pub const tail_target = impl.tail_target;
 pub const sioq_dynamoe = impl.sioq_dynamoe;
+pub const ane_shared = impl.ane_shared;
 
 test {
     _ = impl;

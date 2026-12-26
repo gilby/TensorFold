@@ -21,8 +21,16 @@ pub const Chunk = struct {
     /// constants the last encoded group added, the next split's size estimate
     last: usize = 0,
 
+    /// A shared event's value, set or waited for at a buffer's edge.
+    pub const Edge = struct { event: mtl.SharedEvent, value: u64 };
+
     pub fn open(ch: *Chunk, q: mtl.Queue) void {
+        ch.openAfter(q, null);
+    }
+
+    fn openAfter(ch: *Chunk, q: mtl.Queue, ready: ?Edge) void {
         ch.cbs[ch.n] = q.commandBuffer();
+        if (ready) |r| ch.cbs[ch.n].waitFor(r.event, r.value);
         ch.e = ch.cbs[ch.n].compute(.serial);
         ch.dispatch = .serial;
         ch.n += 1;
@@ -39,7 +47,13 @@ pub const Chunk = struct {
     }
 
     pub fn close(ch: *Chunk) void {
+        ch.closeWith(null);
+    }
+
+    /// Metal 3 takes an event only between encoders: `done` after this one's end, `ready` before the next's start.
+    fn closeWith(ch: *Chunk, done: ?Edge) void {
         ch.e.end();
+        if (done) |d| ch.cbs[ch.n - 1].signal(d.event, d.value);
         ch.at[ch.n - 1] = mtl.clock.seconds();
         ch.cbs[ch.n - 1].commit();
         ch.dispatch = .serial;
@@ -66,6 +80,29 @@ pub const Chunk = struct {
         ch.close();
         if (ch.n == cap) try ch.flush();
         ch.open(q);
+    }
+
+    /// Retires the oldest `count` committed buffers so `n < cap` while keeping recent GPU/ANE buffers in flight.
+    pub fn retireOldest(ch: *Chunk, count: usize) !void {
+        const m = @min(count, ch.n);
+        if (m == 0) return;
+        for (ch.cbs[0..m]) |cb| cb.wait();
+        for (ch.cbs[0..m]) |cb| try submitted(cb);
+        for (ch.cbs[0..m], ch.at[0..m], 0..) |cb, at, k| {
+            ch.gpu_s += cb.gpuSeconds();
+            const ready = if (k == 0) at else @max(at, ch.cbs[k - 1].gpuEnd());
+            ch.late_s += @max(0, cb.gpuStart() - ready);
+        }
+        std.mem.copyForwards(mtl.CommandBuffer, ch.cbs[0 .. ch.n - m], ch.cbs[m..ch.n]);
+        std.mem.copyForwards(f64, ch.at[0 .. ch.n - m], ch.at[m..ch.n]);
+        ch.n -= m;
+    }
+
+    /// The open buffer closes setting `done`, the next opens after `ready`; a full set waits out only its oldest half.
+    pub fn handOff(ch: *Chunk, q: mtl.Queue, done: ?Edge, ready: ?Edge) !void {
+        ch.closeWith(done);
+        if (ch.n == cap) try ch.retireOldest(cap / 2);
+        ch.openAfter(q, ready);
     }
 
     /// Splits the open buffer when its constants reach the watermark; returns true if reopened.

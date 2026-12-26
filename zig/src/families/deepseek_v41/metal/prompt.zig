@@ -17,6 +17,8 @@ const pp = @import("prompt_prof.zig");
 const pc = @import("prompt_chunk.zig");
 const pe = @import("prompt_engram.zig");
 const lora_ = @import("lora.zig");
+const ane_shared = @import("ane_shared.zig");
+const Rewind = @import("prompt_rewind.zig").Rewind;
 const Chunk = pc.Chunk;
 
 const Config = host.config.Config;
@@ -121,6 +123,10 @@ pub const Prompt = struct {
     stage_hits: u64 = 0,
     /// each set's Engram row ids of every layer ([rows][cols], one hash pass a chunk), then the hashes' scratch
     ix: []i64 = &.{},
+    /// optional Stage D Apple Neural Engine parallel Shared Expert runner (`TF_DSV41_ANE_SHARED=1`)
+    ane: ?*ane_shared.SharedAne = null,
+    /// the state before the chunk being run, kept while the Neural Engine runs part of it
+    rewind: Rewind = .{},
 
     pub fn init(device: mtl.Device, c: *const Config, o: Opts, limit: u32) !Prompt {
         return initWith(device, c, o, limit, false);
@@ -146,7 +152,14 @@ pub const Prompt = struct {
         return .{ .o = o, .d = d, .s = s, .b = b, .ix = ix };
     }
 
+    pub fn initAne(p: *Prompt, a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, c: *const Config, layers: []const weights.Layer) void {
+        if (p.ane != null) return;
+        p.ane = ane_shared.SharedAne.open(a, device, queue, c, layers, p.o.chunk);
+    }
+
     pub fn deinit(p: *Prompt) void {
+        if (p.ane) |sh| sh.close();
+        p.rewind.deinit();
         p.s.deinit();
         p.b.deinit();
         std.heap.page_allocator.free(p.ix);
@@ -199,6 +212,8 @@ pub const Prompt = struct {
             defer pool.pop();
             const te = now();
             const filled = p.prof.prep_ns;
+            const wrote = slot.regions[0..p.d];
+            const ane = try p.hold(wrote);
             var ch = try p.encoderChunk(env, slot, tail, a, b, cur, late);
             p.prof.enc_ns += (now() - te) - (p.prof.prep_ns - filled);
             var ahead: anyerror!void = {};
@@ -216,6 +231,12 @@ pub const Prompt = struct {
             const ran = ch.wait();
             p.prof.stall_ns += now() - t0;
             try ran;
+            if (ane) |sh| if (sh.checkAndDisableOnFailure()) {
+                p.rewind.back(wrote);
+                var retry_ch = try p.encoderChunk(env, slot, tail, a, b, cur, null);
+                try retry_ch.wait();
+                ch = retry_ch;
+            };
             if (env.model.dynamoe) |dm| dm.stepAndCommit(env.model.layers, true);
             p.prof.gpu_s += ch.gpuSeconds();
             p.prof.enc_late_s += ch.lateSeconds();
@@ -225,6 +246,14 @@ pub const Prompt = struct {
             if (b == upto and nb > b) p.stage = .{ .tail = tail, .a = b, .b = nb, .set = 1 - cur };
             cur = 1 - cur;
         }
+    }
+
+    /// The regions a chunk is about to write, kept for its rerun while the Neural Engine is in use (null: it is not).
+    fn hold(p: *Prompt, regions: []const kv.Region) !?*ane_shared.SharedAne {
+        const sh = p.ane orelse return null;
+        if (!sh.isActive()) return null;
+        try p.rewind.take(regions);
+        return sh;
     }
 
     /// A cold chunk's first run of rows: 0 by default (chunk runs whole; Phase 3 A/B showed seg=30 regresses warm
@@ -467,12 +496,26 @@ pub const Prompt = struct {
         p.imageFlags(a, b);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        const wrote = slot.regions[p.d..];
+        const ane = try p.hold(wrote);
+        const counts = .{ p.keys, p.outs };
         var ch: Chunk = .{};
         ch.open(env.queue);
         const done = p.decoderPass(env, slot, tail, &ch, a, b, wmin);
         if (done) |_| ch.close() else |_| ch.abandon();
         try done;
         try ch.wait();
+        if (ane) |sh| if (sh.checkAndDisableOnFailure()) {
+            p.rewind.back(wrote);
+            p.keys, p.outs = counts;
+            var retry_ch: Chunk = .{};
+            retry_ch.open(env.queue);
+            const retry_done = p.decoderPass(env, slot, tail, &retry_ch, a, b, wmin);
+            if (retry_done) |_| retry_ch.close() else |_| retry_ch.abandon();
+            try retry_done;
+            try retry_ch.wait();
+            ch = retry_ch;
+        };
         p.prof.dec_gpu_s += ch.gpuSeconds();
         p.prof.dec_late_s += ch.lateSeconds();
     }
@@ -566,7 +609,7 @@ pub const Prompt = struct {
     }
 
     fn px(p: *const Prompt, env: Env, slot: *const kv.Slot, a: u32, b: u32) pl.Px {
-        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop, .lora = env.lora, .lora_on = env.lora_on, .dynamoe = env.model.dynamoe, .kv_mean = env.model.kv_mean };
+        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop, .lora = env.lora, .lora_on = env.lora_on, .dynamoe = env.model.dynamoe, .kv_mean = env.model.kv_mean, .ane = p.ane, .queue = env.queue };
     }
 
     fn io(p: *const Prompt, at: usize) pl.Io {
